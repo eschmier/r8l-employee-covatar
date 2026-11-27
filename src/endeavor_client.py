@@ -47,7 +47,6 @@ adjust the field names there.
 """
 from __future__ import annotations
 
-import base64
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -209,22 +208,19 @@ class EndeavorClient:
         """Uploads an image (e.g. a new employee headshot) to Endeavor's
         media library. Returns the new media id.
 
-        NOTE: unverified against a real server - the OpenAPI schema
-        (MediaCreate) declares the request as `application/json` with a
-        `file` field of format `binary`, which is unusual. We send it as
-        base64 text first; if that 415s/422s, the next thing to try is a
-        true multipart/form-data POST instead.
+        CONFIRMED against a real server: despite the OpenAPI schema
+        (MediaCreate) declaring the request as `application/json` with a
+        `file` field of format `binary`, a JSON body with a base64 string
+        was rejected with `422 "missing file: this field is required"` -
+        it actually wants a genuine multipart/form-data upload. Do not set
+        a Content-Type header here; `requests` sets the correct
+        multipart boundary automatically when `files=` is used.
         """
-        payload = {
-            "name": name,
-            "content_type": content_type,
-            "file": base64.b64encode(file_bytes).decode("ascii"),
-        }
         resp = self._request(
             "POST",
             "/v2/media",
-            json=payload,
-            headers={"Content-Type": "application/json"},
+            data={"name": name, "content_type": content_type},
+            files={"file": (name, file_bytes, content_type)},
         )
         return resp.json()["id"]
 
