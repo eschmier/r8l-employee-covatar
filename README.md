@@ -26,9 +26,38 @@ there (agent id `01M8AF75TT82ZQSTVHPJDWZGQT`).
    + password) approves or rejects it, with full visibility into both
    the compare and validate reports.
 
+## Auth: how Quarterdeck tokens are obtained
+
+Endeavor expects a Quarterdeck bearer JWT, and Quarterdeck issues those
+from an API key (a `client_id`/`client_secret` pair, created at
+`auth.qa.guidelight.dev/apikeys` -> "Create API Key"). This is **not** a
+standard OAuth2 `client_credentials` exchange:
+
+- Quarterdeck's own OIDC discovery document
+  (`/.well-known/openid-configuration`) advertises `token_endpoint` as
+  `/v1/reauthenticate` - but that path actually requires a
+  `refresh_token` (confirmed: `400 "missing refresh_token: this field is
+  required"`). It's only for renewing a token you already have.
+- The real initial-exchange endpoint, confirmed live (a bogus
+  `client_id`/`client_secret` pair got a clean `401 "login failed, please
+  check your credentials"` rather than a 404 or validation error), is:
+  ```
+  POST https://auth.qa.guidelight.dev/v1/authenticate
+  {"client_id": "...", "client_secret": "..."}
+  ```
+  `src/endeavor_client.py`'s `QuarterdeckAuth` already targets this and
+  is the default when `ENDEAVOR_CLIENT_ID`/`ENDEAVOR_CLIENT_SECRET` are
+  set.
+- **Still unverified**: the exact field names in a *successful* response
+  (what the token and its expiry are called) - only the failure path was
+  confirmed, since no real key was available while wiring this up.
+  `QuarterdeckAuth._refresh` tries a few common field-name variants; if
+  `scripts/smoke_test.py` fails with "no recognizable token field", print
+  the raw response and adjust the field names there.
+
 ## Known open question
 
-`src/endeavor_client.py`'s `trigger_run()` is the one piece that is
+`src/endeavor_client.py`'s `trigger_run()` is the one piece still
 **unverified against a real bearer token**. While building this, every
 attempt to flip an experiment's status from `draft` to `active` via the
 documented `PATCH`/`PUT` endpoints was rejected as read-only, and the one
@@ -38,12 +67,13 @@ calls with `"this endpoint is only available to user interface
 requests."` Endeavor's own OpenAPI spec says bearer-token requests are
 exempt from that specific check (it's aimed at browser-origin
 verification, not API clients) - so this may simply work once a real
-`ENDEAVOR_TOKEN` is plugged in. **The very first thing to do once you have
-a token is run `python -m scripts.smoke_test` (see below) and watch
-whether `trigger_run` succeeds.** If it still fails with the same "UI
-only" message even with a real bearer token, that's a question for
-whoever administers your Endeavor instance: "how does a service-account /
-bearer-token client start an experiment run programmatically?"
+Quarterdeck-issued token is plugged in. **The very first thing to do once
+you have a working API key is run `python -m scripts.smoke_test` (see
+below) and watch whether `trigger_run` succeeds.** If it still fails with
+the same "UI only" message even with a real bearer token, that's a
+question for whoever administers your Endeavor instance: "how does a
+service-account / bearer-token client start an experiment run
+programmatically?"
 
 ## Setup
 
@@ -54,7 +84,9 @@ bearer-token client start an experiment run programmatically?"
    ```
 3. **Secrets**: copy `.streamlit/secrets.toml.example` to
    `.streamlit/secrets.toml` and fill in:
-   - `ENDEAVOR_TOKEN` - a bearer token for `qa.guidelight.dev`
+   - `ENDEAVOR_CLIENT_ID` / `ENDEAVOR_CLIENT_SECRET` - from an API key
+     created at `auth.qa.guidelight.dev/apikeys` (preferred), OR
+     `ENDEAVOR_TOKEN` - a static bearer token (simpler, expires)
    - `DATABASE_URL` - your Neon connection string
    - (the `ENDEAVOR_*_ID` values are already filled in with this app's
      agent/task ids - only change them if the Endeavor-side tasks are
@@ -63,7 +95,9 @@ bearer-token client start an experiment run programmatically?"
    ```
    python -c "from src.auth import seed_hr_admin; seed_hr_admin('<DATABASE_URL>', '<username>', '<temp-password>', '<Display Name>')"
    ```
-5. **Run locally**: `streamlit run app.py`
+5. **Smoke test**: `python -m scripts.smoke_test` - confirms auth works
+   and checks the run-trigger open question above.
+6. **Run locally**: `streamlit run app.py`
 
 ## Deploying on Streamlit Community Cloud
 

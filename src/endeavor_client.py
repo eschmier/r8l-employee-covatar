@@ -21,6 +21,29 @@ fails with a real token, this module needs a different trigger mechanism
 and that's a conversation to have with whoever administers Endeavor for
 your org (ask specifically: "how does a service account/bearer-token
 client start an experiment run?").
+
+AUTH NOTE: Quarterdeck (Rotational's shared auth service, which issues
+the bearer JWTs Endeavor expects) does NOT use a standard OAuth2
+client_credentials token endpoint. Confirmed directly against
+auth.qa.guidelight.dev: its OIDC discovery document
+(`/.well-known/openid-configuration`) advertises `token_endpoint` as
+`/v1/reauthenticate`, but that path actually requires a `refresh_token`
+(400 "missing refresh_token: this field is required") - it's only for
+renewing a token you already have, not for the initial exchange. The
+real initial-exchange endpoint, confirmed live (a bogus client_id/secret
+pair got a clean 401 "login failed, please check your credentials"
+rather than a 404 or validation error), is:
+
+    POST https://auth.qa.guidelight.dev/v1/authenticate
+    {"client_id": "...", "client_secret": "..."}
+
+QuarterdeckAuth below targets this endpoint. The exact shape of a
+*successful* response (field names for the token and its expiry) was
+not verified empirically - only the failure path was, since no real
+credentials were available while wiring this up. `_refresh()` below
+checks a few common field-name variants; if it raises a KeyError-style
+EndeavorError after a 200 response, print the raw response body and
+adjust the field names there.
 """
 from __future__ import annotations
 
@@ -37,17 +60,23 @@ class EndeavorError(RuntimeError):
 
 
 class QuarterdeckAuth:
-    """OAuth2 client-credentials token source for Rotational's Quarterdeck
-    auth service. Fetches a JWT on first use and transparently refreshes it
-    shortly before it expires. Treated as the preferred auth path per
-    Endeavor's own API docs (see endeavor_client.py module docstring).
+    """Token source for Rotational's Quarterdeck auth service, using an API
+    key (client_id/client_secret pair, created under Quarterdeck's "API
+    Keys" admin page) to obtain a bearer JWT. Fetches a token on first use
+    and transparently refreshes it shortly before it expires.
+
+    NOT a standard OAuth2 client_credentials exchange - see the AUTH NOTE
+    in this module's docstring for how this was determined. The default
+    `token_url` (https://auth.qa.guidelight.dev/v1/authenticate) is the
+    confirmed-live endpoint for the qa.guidelight.dev instance; pass a
+    different one if pointed at another Quarterdeck instance.
     """
 
     def __init__(
         self,
-        token_url: str,
         client_id: str,
         client_secret: str,
+        token_url: str = "https://auth.qa.guidelight.dev/v1/authenticate",
         audience: str | None = None,
         timeout: float = 15.0,
     ):
@@ -66,23 +95,34 @@ class QuarterdeckAuth:
         return self._token  # type: ignore[return-value]
 
     def _refresh(self) -> None:
-        payload = {
-            "grant_type": "client_credentials",
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }
+        payload = {"client_id": self.client_id, "client_secret": self.client_secret}
         if self.audience:
             payload["audience"] = self.audience
-        resp = requests.post(self.token_url, data=payload, timeout=self.timeout)
+        resp = requests.post(
+            self.token_url,
+            json=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=self.timeout,
+        )
         if resp.status_code >= 400:
             raise EndeavorError(
                 f"Failed to obtain Quarterdeck token from {self.token_url}: "
                 f"{resp.status_code} {resp.text[:500]}"
             )
         data = resp.json()
-        self._token = data["access_token"]
-        # Default to a conservative 5 minutes if expires_in is missing.
-        self._expires_at = time.time() + float(data.get("expires_in", 300))
+        # Field names for a *successful* response weren't verified against
+        # a real key while wiring this up - try the common variants rather
+        # than hard-failing on the first mismatch.
+        token = data.get("access_token") or data.get("token") or data.get("accessToken")
+        if not token:
+            raise EndeavorError(
+                "Quarterdeck returned 200 but no recognizable token field. "
+                f"Raw response: {resp.text[:500]} -- update QuarterdeckAuth._refresh "
+                "with the correct field name."
+            )
+        self._token = token
+        expires_in = data.get("expires_in") or data.get("expiresIn") or 300
+        self._expires_at = time.time() + float(expires_in)
 
 
 @dataclass
@@ -125,7 +165,7 @@ class EndeavorClient:
     @classmethod
     def from_settings(cls, settings) -> "EndeavorClient":
         """Builds the right auth mode from a config.Settings instance."""
-        if settings.endeavor_client_id and settings.endeavor_client_secret and settings.endeavor_token_url:
+        if settings.endeavor_client_id and settings.endeavor_client_secret:
             auth = QuarterdeckAuth(
                 token_url=settings.endeavor_token_url,
                 client_id=settings.endeavor_client_id,

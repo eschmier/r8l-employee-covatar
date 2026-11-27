@@ -5,12 +5,14 @@ don't run inside Streamlit).
 Two ways to authenticate to Endeavor, picked automatically based on which
 secrets are present:
 
-1. Client-credentials (preferred): set ENDEAVOR_CLIENT_ID,
-   ENDEAVOR_CLIENT_SECRET, and ENDEAVOR_TOKEN_URL (and optionally
-   ENDEAVOR_AUDIENCE). The app exchanges these for a short-lived
-   Quarterdeck JWT and refreshes it automatically. This is the
-   "verified bearer-token" path Endeavor's own API docs describe as
-   exempt from browser-origin checks.
+1. Client-credentials (preferred): set ENDEAVOR_CLIENT_ID and
+   ENDEAVOR_CLIENT_SECRET (an API key pair created in Quarterdeck's "API
+   Keys" admin page at auth.qa.guidelight.dev/apikeys). The app exchanges
+   these for a short-lived Quarterdeck JWT (via POST .../v1/authenticate -
+   see the AUTH NOTE at the top of endeavor_client.py for how this
+   endpoint was found) and refreshes it automatically. ENDEAVOR_TOKEN_URL
+   and ENDEAVOR_AUDIENCE are optional overrides; the default token URL is
+   correct for the qa.guidelight.dev instance.
 2. Static token (fallback / quick local testing): set ENDEAVOR_TOKEN to
    a JWT you already have. Simpler, but it will expire and isn't the
    path Endeavor's docs recommend for service clients.
@@ -56,16 +58,16 @@ def load_settings() -> Settings:
     token = _get("ENDEAVOR_TOKEN")
     client_id = _get("ENDEAVOR_CLIENT_ID")
     client_secret = _get("ENDEAVOR_CLIENT_SECRET")
-    token_url = _get("ENDEAVOR_TOKEN_URL")
+    token_url = _get("ENDEAVOR_TOKEN_URL", "https://auth.qa.guidelight.dev/v1/authenticate")
     audience = _get("ENDEAVOR_AUDIENCE")
 
-    if not token and not (client_id and client_secret and token_url):
+    if not token and not (client_id and client_secret):
         raise RuntimeError(
             "No Endeavor credentials configured. Either set ENDEAVOR_TOKEN "
-            "(a static JWT), or set ENDEAVOR_CLIENT_ID, ENDEAVOR_CLIENT_SECRET "
-            "and ENDEAVOR_TOKEN_URL (client-credentials / Quarterdeck M2M, "
-            "preferred) in .streamlit/secrets.toml (local) or the app's "
-            "Secrets panel (Streamlit Cloud)."
+            "(a static JWT), or set ENDEAVOR_CLIENT_ID and ENDEAVOR_CLIENT_SECRET "
+            "(client-credentials / Quarterdeck API key, preferred) in "
+            ".streamlit/secrets.toml (local) or the app's Secrets panel "
+            "(Streamlit Cloud)."
         )
 
     database_url = _get("DATABASE_URL")
