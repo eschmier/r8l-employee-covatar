@@ -159,3 +159,9 @@ def create_hr_admin(database_url: str, username: str, password_hash: str, displa
                ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash""",
             (username, password_hash, display_name),
         )
+
+
+def count_hr_admins(database_url: str) -> int:
+    with get_conn(database_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM hr_admins")
+        return cur.fetchone()[0]

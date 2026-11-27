@@ -1,10 +1,20 @@
-"""HR admin review queue. Username/password login (small fixed team)."""
+"""HR admin review queue. Username/password login (small fixed team).
+
+First run: if the hr_admins table is empty, this page shows a one-time
+"set up the first HR admin" form instead of a login form, so the very
+first account can be created straight from the deployed app - no local
+scripts, no hand-hashing a password, nothing to paste into Neon directly.
+Once at least one account exists, this form never shows again; add
+further reviewers the same way as that first one (log in, ask the first
+admin to add you - see the note below the login form), or by rerunning
+seed_hr_admin locally if you prefer.
+"""
 from __future__ import annotations
 
 import streamlit as st
 
 from src import db
-from src.auth import verify_hr_login
+from src.auth import hash_password, is_valid_email, verify_hr_login
 from src.config import load_settings
 
 st.set_page_config(page_title="HR Review", page_icon="🗂️")
@@ -13,6 +23,29 @@ st.title("HR review queue")
 settings = load_settings()
 
 if "hr_user" not in st.session_state:
+    if db.count_hr_admins(settings.database_url) == 0:
+        st.info("No HR admin accounts exist yet. Set up the first one below.")
+        with st.form("first_admin_setup"):
+            new_username = st.text_input("Choose a username")
+            new_display_name = st.text_input("Your name")
+            new_password = st.text_input("Choose a password", type="password")
+            new_password_confirm = st.text_input("Confirm password", type="password")
+            setup_submitted = st.form_submit_button("Create my HR admin account")
+        if setup_submitted:
+            if not new_username or not new_display_name or not new_password:
+                st.error("All fields are required.")
+            elif new_password != new_password_confirm:
+                st.error("Passwords don't match.")
+            elif len(new_password) < 8:
+                st.error("Password should be at least 8 characters.")
+            else:
+                db.create_hr_admin(
+                    settings.database_url, new_username.strip(), hash_password(new_password), new_display_name.strip()
+                )
+                st.success("Account created. Log in below.")
+                st.rerun()
+        st.stop()
+
     with st.form("login"):
         username = st.text_input("Username")
         password = st.text_input("Password", type="password")
@@ -31,6 +64,23 @@ st.write(f"Logged in as **{st.session_state.hr_display_name}**")
 if st.button("Log out"):
     del st.session_state["hr_user"]
     st.rerun()
+
+with st.expander("Add another HR reviewer"):
+    with st.form("add_admin"):
+        add_username = st.text_input("Username")
+        add_display_name = st.text_input("Name")
+        add_password = st.text_input("Temporary password", type="password")
+        add_submitted = st.form_submit_button("Add reviewer")
+    if add_submitted:
+        if not add_username or not add_display_name or not add_password:
+            st.error("All fields are required.")
+        elif len(add_password) < 8:
+            st.error("Password should be at least 8 characters.")
+        else:
+            db.create_hr_admin(
+                settings.database_url, add_username.strip(), hash_password(add_password), add_display_name.strip()
+            )
+            st.success(f"Added {add_display_name} ({add_username}). Share the temporary password with them directly.")
 
 st.divider()
 
