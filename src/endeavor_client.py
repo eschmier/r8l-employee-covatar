@@ -160,10 +160,27 @@ class QuarterdeckAuth:
             payload = {"client_id": self.client_id, "client_secret": self.client_secret}
             if self.audience:
                 payload["audience"] = self.audience
+
+        # NEEDED for /v1/login (not reproduced for /v1/authenticate, but
+        # harmless to send either way): a bare server-to-server POST with
+        # no Origin/Referer gets 403 "csrf verification failed for
+        # request". Confirmed the cause isn't cookies/session - the same
+        # call from a browser succeeds even with credentials explicitly
+        # stripped out - which points at Origin/Referer (a real browser
+        # attaches these automatically; `requests` does not unless told
+        # to). Adding them here is the best next attempt, not yet
+        # confirmed to fully resolve it - if this specific error persists
+        # after deploying, that's the thing to re-examine.
+        origin = "/".join(url.split("/")[:3])  # scheme://host from the full URL
         resp = requests.post(
             url,
             json=payload,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Origin": origin,
+                "Referer": origin + "/login",
+            },
             timeout=self.timeout,
         )
         if resp.status_code >= 400:
