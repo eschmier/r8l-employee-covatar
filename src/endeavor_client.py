@@ -304,7 +304,8 @@ class EndeavorClient:
         headers = kwargs.pop("headers", {}) or {}
         headers["Authorization"] = f"Bearer {self._current_token()}"
         kwargs["headers"] = headers
-        resp = self.session.request(method, self._url(path), timeout=self.timeout, **kwargs)
+        timeout = kwargs.pop("timeout", None) or self.timeout
+        resp = self.session.request(method, self._url(path), timeout=timeout, **kwargs)
         if resp.status_code >= 400:
             raise EndeavorError(
                 f"{method} {path} -> {resp.status_code}: {resp.text[:500]}"
