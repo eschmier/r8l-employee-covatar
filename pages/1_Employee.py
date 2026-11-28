@@ -1,5 +1,6 @@
-"""Employee flow: upload headshot -> generate -> refine (N rounds) ->
-select final -> auto compare+refine+validate -> submit to HR.
+"""Employee flow: upload headshot -> generate -> refine (N rounds, with a
+gallery to look back at and reselect any earlier version) -> select
+final -> auto compare+refine+validate -> submit to HR.
 
 Every generation/refine/compare/validate call below goes through one of
 the 5 deployed Endeavor task endpoints, chained together: the "Use this
@@ -12,7 +13,9 @@ keyed off `st.session_state`, scoped to one browser tab/session. The
 "start over with a new headshot clears everything" requirement is
 implemented literally: uploading a new headshot resets every piece of
 state tied to the previous draft (prior rounds, prior prompts, selected
-avatar) rather than layering a new draft alongside the old one.
+avatar) rather than layering a new draft alongside the old one. This
+also means the "previous generations" gallery below only covers the
+current session - it is not persisted across browser restarts.
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ from src import db
 from src.auth import is_valid_email
 from src.config import load_settings
 from src.endeavor_client import EndeavorClient, EndeavorError
-from src.pipeline import AvatarPipeline
+from src.pipeline import AvatarPipeline, StepResult
 
 # Used only if HR hasn't run Task 1 (Extract style parameters) yet - see
 # pages/2_HR_Admin.py's "Refresh style book from library" action, which
@@ -36,7 +39,7 @@ FALLBACK_STYLE_BOOK = """1. Artistic Style: Painterly digital illustration, soft
 INSTRUCTIONS = """**Instructions**
 - Upload a clear, recent headshot of yourself.
 - Describe the custom background you'd like (e.g. "a cozy library with warm lighting").
-- You can refine the result with follow-up prompts as many times as you like.
+- You can refine the result with follow-up prompts as many times as you like, and look back at any earlier version below the current one.
 - **Restrictions:** no copyrighted characters, logos, mascots, or trademarked locations (e.g. no Disney characters or theme park landmarks) in the background, and nothing unsafe or inappropriate for a professional workplace photo. Every submission is automatically screened for this before it reaches HR.
 - If you want to use a different headshot, you must start over - this clears your current draft entirely."""
 
@@ -45,6 +48,58 @@ def reset_draft():
     for key in list(st.session_state.keys()):
         if key.startswith("draft_"):
             del st.session_state[key]
+
+
+def record_round(prompt_text: str, result: StepResult) -> None:
+    """Appends a successful generate/refine result to both the DB (a
+    light audit trail) and this session's in-memory gallery, and makes
+    it the current avatar."""
+    st.session_state.draft_round_number += 1
+    round_id = db.add_generation_round(
+        settings.database_url, st.session_state.draft_id,
+        st.session_state.draft_round_number, prompt_text, result.model,
+    )
+    st.session_state.draft_current_round_id = round_id
+    st.session_state.draft_current_image = result.output_image
+    st.session_state.draft_current_image_ct = result.output_image_content_type or "image/jpeg"
+    st.session_state.draft_history.append(
+        {
+            "round": st.session_state.draft_round_number,
+            "round_id": round_id,
+            "prompt": prompt_text,
+            "image": result.output_image,
+            "ct": st.session_state.draft_current_image_ct,
+        }
+    )
+    st.session_state.draft_refine_feedback = None
+
+
+def describe_refine_failure(result: StepResult | None, error: Exception | None) -> str:
+    """Turns a failed generate/refine attempt into something the employee
+    can actually act on, instead of a bare outcome code or a raw HTTP
+    error body. Endeavor's deployed tasks can decline a request (e.g. one
+    that falls outside what the model/content policy allows) and still
+    return 200 with explanatory text instead of an image - surface that
+    text when present, since it's the most useful feedback available."""
+    if result is not None:
+        reason = (result.output_text or "").strip()
+        if reason:
+            return (
+                "That request couldn't be completed - the model responded instead of "
+                f"producing a new image:\n\n> {reason}"
+            )
+        return (
+            f"That request couldn't be completed (outcome: {result.outcome}). This can "
+            "happen if the request falls outside what's supported or permitted - try "
+            "rephrasing it, or describing a different change."
+        )
+    if isinstance(error, EndeavorError):
+        return (
+            "That request couldn't be processed. This can happen if the request isn't "
+            "supported or permitted (for example, asking for something outside the "
+            "allowed content policy). Try rephrasing it."
+        )
+    return f"Unexpected error: {error}"
 
 
 st.set_page_config(page_title="Employee Avatar Studio", page_icon="🙋")
@@ -69,6 +124,8 @@ if "draft_id" not in st.session_state:
         if not is_valid_email(email):
             st.error("Please enter a valid work email.")
         else:
+            result = None
+            error = None
             try:
                 headshot_bytes = headshot_file.getvalue()
                 headshot_content_type = headshot_file.type or "image/jpeg"
@@ -86,36 +143,34 @@ if "draft_id" not in st.session_state:
                     result = pipeline.generate(
                         headshot_bytes, headshot_content_type, background_prompt, style_book
                     )
-                    if not result.succeeded or not result.output_image:
-                        st.error(f"Avatar generation did not succeed (outcome: {result.outcome}).")
-                        st.stop()
-                    round_id = db.add_generation_round(
-                        settings.database_url, draft_id, 1, background_prompt, result.model,
-                    )
-                    st.session_state.draft_id = draft_id
-                    st.session_state.draft_email = email
-                    st.session_state.draft_background_prompt = background_prompt
-                    st.session_state.draft_round_number = 1
-                    st.session_state.draft_current_round_id = round_id
-                    st.session_state.draft_current_image = result.output_image
-                    st.session_state.draft_current_image_ct = (
-                        result.output_image_content_type or "image/jpeg"
-                    )
-            except EndeavorError as e:
-                st.error(f"Endeavor error: {e}")
+            except Exception as e:  # noqa: BLE001 - surfaced to the user below
+                error = e
+
+            if error is not None or not result or not result.succeeded or not result.output_image:
+                st.warning(describe_refine_failure(result, error))
                 st.stop()
-            except Exception as e:
-                st.error(f"Unexpected error: {e}")
-                st.stop()
+
+            st.session_state.draft_id = draft_id
+            st.session_state.draft_email = email
+            st.session_state.draft_background_prompt = background_prompt
+            st.session_state.draft_round_number = 0
+            st.session_state.draft_history = []
+            st.session_state.draft_refine_feedback = None
+            record_round(background_prompt, result)
             st.rerun()
 else:
     st.subheader(f"Draft in progress - round {st.session_state.draft_round_number}")
     st.image(st.session_state.draft_current_image, caption="Current avatar", width=350)
 
+    if st.session_state.get("draft_refine_feedback"):
+        st.warning(st.session_state.draft_refine_feedback)
+
     refine_col, select_col = st.columns(2)
     with refine_col:
         refinement_note = st.text_input("Refine with another prompt")
         if st.button("Refine", disabled=not refinement_note):
+            result = None
+            error = None
             try:
                 with st.spinner("Refining via Endeavor..."):
                     result = pipeline.refine(
@@ -124,25 +179,17 @@ else:
                         style_book,
                         refinement_note,
                     )
-                    if not result.succeeded or not result.output_image:
-                        st.error(f"Refinement did not succeed (outcome: {result.outcome}).")
-                        st.stop()
-                    st.session_state.draft_round_number += 1
-                    round_id = db.add_generation_round(
-                        settings.database_url, st.session_state.draft_id,
-                        st.session_state.draft_round_number, refinement_note, result.model,
-                    )
-                    st.session_state.draft_current_round_id = round_id
-                    st.session_state.draft_current_image = result.output_image
-                    st.session_state.draft_current_image_ct = (
-                        result.output_image_content_type or "image/jpeg"
-                    )
-            except EndeavorError as e:
-                st.error(f"Endeavor error: {e}")
-                st.stop()
-            except Exception as e:
-                st.error(f"Unexpected error: {e}")
-                st.stop()
+            except Exception as e:  # noqa: BLE001
+                error = e
+
+            if error is not None or not result or not result.succeeded or not result.output_image:
+                # Feedback that survives the rerun, so it's still visible
+                # after the page refreshes - mirrors the blocked-submission
+                # pattern below.
+                st.session_state.draft_refine_feedback = describe_refine_failure(result, error)
+                st.rerun()
+
+            record_round(refinement_note, result)
             st.rerun()
 
     with select_col:
@@ -166,14 +213,13 @@ else:
                         style_book,
                         compare.output_text or "(no comparison notes produced)",
                     )
+                    auto_refine_failed = not (refine.succeeded and refine.output_image)
                     final_image = (
-                        refine.output_image
-                        if refine.succeeded and refine.output_image
+                        refine.output_image if not auto_refine_failed
                         else st.session_state.draft_current_image
                     )
                     final_image_ct = (
-                        refine.output_image_content_type
-                        if refine.succeeded and refine.output_image
+                        refine.output_image_content_type if not auto_refine_failed
                         else st.session_state.draft_current_image_ct
                     )
                     validate = pipeline.validate(
@@ -187,9 +233,16 @@ else:
                     )
                     checks = {"raw_report": validate.output_text}
 
+                    # Make sure whatever's displayed/recorded matches exactly
+                    # what was actually validated - whether or not the
+                    # auto-refine pass produced a new image.
+                    if not auto_refine_failed:
+                        record_round("(automatic refinement pass before submission)", refine)
+
                     if verdict == "DO_NOT_PUBLISH":
                         st.session_state.draft_blocked_report = validate.output_text
                     else:
+                        st.session_state.draft_blocked_report = None
                         db.create_submission(
                             settings.database_url, st.session_state.draft_id,
                             st.session_state.draft_current_round_id,
@@ -218,6 +271,30 @@ else:
 
     if st.session_state.get("draft_submitted"):
         st.success("Submitted to HR for approval. You'll be notified once it's reviewed.")
+
+    # ---- previous generations gallery ---------------------------------
+    history = st.session_state.get("draft_history", [])
+    if len(history) > 1:
+        st.divider()
+        st.subheader("Previous generations")
+        st.caption("Look back at earlier versions from this session and pick one to continue from.")
+        # Most recent first, excluding the current one (already shown above).
+        for entry in reversed(history[:-1]):
+            with st.container(border=True):
+                cols = st.columns([1, 2])
+                with cols[0]:
+                    st.image(entry["image"], width=160)
+                with cols[1]:
+                    st.caption(f"Round {entry['round']}")
+                    st.write(entry["prompt"])
+                    if st.button("Use this version as current", key=f"select_round_{entry['round']}"):
+                        st.session_state.draft_current_image = entry["image"]
+                        st.session_state.draft_current_image_ct = entry["ct"]
+                        st.session_state.draft_current_round_id = entry["round_id"]
+                        st.session_state.draft_blocked_report = None
+                        st.session_state.draft_submitted = False
+                        st.session_state.draft_refine_feedback = None
+                        st.rerun()
 
     st.divider()
     if st.button("Start over with a new headshot"):
