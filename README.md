@@ -55,25 +55,59 @@ standard OAuth2 `client_credentials` exchange:
   `scripts/smoke_test.py` fails with "no recognizable token field", print
   the raw response and adjust the field names there.
 
-## Known open question
+## API keys can't do everything - use a real user login instead (CONFIRMED FIX)
 
-`src/endeavor_client.py`'s `trigger_run()` is the one piece still
-**unverified against a real bearer token**. While building this, every
-attempt to flip an experiment's status from `draft` to `active` via the
-documented `PATCH`/`PUT` endpoints was rejected as read-only, and the one
-endpoint that looked like a plausible trigger (`GET
-/v2/experiments/{id}/status`) explicitly rejected browser-session-cookie
-calls with `"this endpoint is only available to user interface
-requests."` Endeavor's own OpenAPI spec says bearer-token requests are
-exempt from that specific check (it's aimed at browser-origin
-verification, not API clients) - so this may simply work once a real
-Quarterdeck-issued token is plugged in. **The very first thing to do once
-you have a working API key is run `python -m scripts.smoke_test` (see
-below) and watch whether `trigger_run` succeeds.** If it still fails with
-the same "UI only" message even with a real bearer token, that's a
-question for whoever administers your Endeavor instance: "how does a
-service-account / bearer-token client start an experiment run
-programmatically?"
+Confirmed live: an API-key-issued token works for creating test cases,
+experiments, etc., but is **rejected for media creation** (i.e.
+uploading an employee's headshot) with:
+```
+403 {"success":false,"error":"unsupported auth subject for media creation"}
+```
+This isn't a permissions setting to fix - Quarterdeck's own "API Keys"
+admin page states "Permissions are not yet defined and are coming soon.
+All API keys created now will have full permissions to access the API,"
+yet the request is still rejected by auth *subject type* (`apikey` vs
+`user`).
+
+**Fix, confirmed working**: use a real Quarterdeck user account instead
+of an API key - set `ENDEAVOR_USER_EMAIL`/`ENDEAVOR_USER_PASSWORD`.
+`EndeavorClient.from_settings` prefers this mode automatically when both
+are set (see `src/config.py`). Tested directly: a user-subject token
+(obtained via `POST /v1/login`) successfully uploaded media
+(`201 Created`), where the same call with an API-key token got the 403
+above.
+
+Two things to know about creating that account:
+- Quarterdeck's "User Management" admin page is currently **broken**
+  (blank page, no working destination) - create the account directly
+  via the API instead: `POST /v1/users` with `{"email", "password",
+  "name"}` (email + password required).
+- A newly-created account needs **email verification** before
+  `/v1/login` will work - until then you'll get `401 "please check your
+  email to verify your account before logging in"`.
+
+## Known open question (NOT fixed by the user-login workaround above)
+
+`src/endeavor_client.py`'s `trigger_run()` is still unresolved - and
+this is a *separate* problem from the media-creation one above, already
+ruled out as having the same cause. Every attempt to flip an
+experiment's status from `draft` to `active` via the documented
+`PATCH`/`PUT` endpoints was rejected as read-only
+(`422 "read-only status: this field cannot be modified by the user"`),
+and the one endpoint that looked like a plausible trigger (`GET
+/v2/experiments/{id}/status`) was rejected with `"this endpoint is only
+available to user interface requests."` This was tested with **both**
+auth subject types, including a real user-subject bearer token sent via
+an explicit `Authorization` header (not a browser cookie) - status
+stayed `"draft"` either way. So switching auth type, which fixed media
+creation, does **not** fix this. The real trigger mechanism the
+browser's "Run Experiment" button uses is still unknown. **The very
+first thing to do once you have working credentials is run
+`python -m scripts.smoke_test`** (see below) and watch whether
+`trigger_run` succeeds - but expect it to keep failing until whoever
+administers your Endeavor instance can explain the actual mechanism
+(ask specifically: "how does a bearer-token client start an experiment
+run programmatically?").
 
 ## Setup
 

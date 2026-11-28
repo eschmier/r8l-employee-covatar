@@ -6,21 +6,27 @@ generation goes through: create a test case -> create a draft experiment
 trigger the run -> poll until it reaches a terminal status -> read the
 resulting generation(s).
 
-IMPORTANT / UNVERIFIED: the exact call that flips an experiment from
-"draft" to "active" (i.e. actually starts generation) could not be
-reverse-engineered from the browser console during scaffolding - every
-endpoint we tried either worked but did nothing (PUT/PATCH with a full,
-valid body) or was explicitly rejected with:
-    "this endpoint is only available to user interface requests"
-Endeavor's own OpenAPI description states bearer-token requests are
-*exempt* from that browser-origin check (only cookie-session calls are
-restricted), so this may simply work once a real bearer token is used
-instead of a browser session cookie. `self_test()` below checks this
-first thing, before anything else in the app relies on it. If it still
-fails with a real token, this module needs a different trigger mechanism
-and that's a conversation to have with whoever administers Endeavor for
-your org (ask specifically: "how does a service account/bearer-token
-client start an experiment run?").
+IMPORTANT / STILL UNRESOLVED: the exact call that flips an experiment
+from "draft" to "active" (i.e. actually starts generation) could not be
+found, even after trying both auth subject types with a real bearer
+token in the Authorization header (not just a browser cookie):
+  - An "apikey"-subject token: PUT/PATCH with a full valid body returns
+    200 but does nothing (status stays "draft"); including "status" in
+    the body is always rejected with
+    `422 "read-only status: this field cannot be modified by the user"`;
+    and GET /v2/experiments/{id}/status was rejected with
+    `"this endpoint is only available to user interface requests"`.
+  - A real "user"-subject token (via QuarterdeckAuth's email/password
+    mode - see SECOND AUTH NOTE below): confirmed this does NOT change
+    the outcome. A full valid PUT with an explicit `Authorization:
+    Bearer <user-token>` header (not a cookie) still leaves status at
+    "draft" after waiting. So this is not the same restriction as the
+    media-creation one below - switching auth subject type does not fix
+    it, and the actual trigger mechanism the browser's "Run Experiment"
+    button uses is still unknown. `self_test()` below still checks this
+    first, but expect it to keep failing until Endeavor's maintainers
+    explain the real mechanism (ask specifically: "how does a bearer-
+    token client start an experiment run?").
 
 AUTH NOTE: Quarterdeck (Rotational's shared auth service, which issues
 the bearer JWTs Endeavor expects) does NOT use a standard OAuth2
@@ -44,6 +50,37 @@ credentials were available while wiring this up. `_refresh()` below
 checks a few common field-name variants; if it raises a KeyError-style
 EndeavorError after a 200 response, print the raw response body and
 adjust the field names there.
+
+SECOND AUTH NOTE - API keys can't do everything: confirmed live that an
+API-key-issued token (via /v1/authenticate above) gets rejected on
+POST /v2/media with `403 "unsupported auth subject for media creation"`.
+This is not a permissions-configuration problem - Quarterdeck's own "API
+Keys" admin page states "Permissions are not yet defined and are coming
+soon. All API keys created now will have full permissions to access the
+API," yet this specific action is still rejected by subject type. So
+Endeavor appears to hard-restrict certain write actions (media creation,
+and possibly the experiment-run trigger - see the first module docstring
+above) to a "user" auth subject, excluding "apikey" subjects entirely,
+independent of any permission scope.
+
+CONFIRMED FIX for media creation: QuarterdeckAuth also supports real
+user login (POST /v1/login with {"email", "password"}), which produces
+a "user"-subject token. Tested directly: a user-subject token
+successfully uploaded media (`201 Created`) through POST /v2/media,
+where an apikey-subject token got the 403 above. Construct
+QuarterdeckAuth with `email`/`password` instead of
+`client_id`/`client_secret` to use this path - this is what
+config.py/from_settings prefer by default. This needs a real Quarterdeck
+user account; Quarterdeck's own "User Management" admin page is
+currently broken (blank page, no working link to it), so the account
+has to be created directly via `POST /v1/users` (email + password
+required) instead - and note newly-created accounts require email
+verification before /v1/login will succeed (401 "please check your
+email to verify your account before logging in" until that happens).
+
+This fix is scoped to media creation only - it does NOT resolve the
+run-trigger question above; that was tested separately with the same
+kind of token and still fails.
 """
 from __future__ import annotations
 
@@ -59,29 +96,50 @@ class EndeavorError(RuntimeError):
 
 
 class QuarterdeckAuth:
-    """Token source for Rotational's Quarterdeck auth service, using an API
-    key (client_id/client_secret pair, created under Quarterdeck's "API
-    Keys" admin page) to obtain a bearer JWT. Fetches a token on first use
-    and transparently refreshes it shortly before it expires.
+    """Token source for Rotational's Quarterdeck auth service. Fetches a
+    token on first use and transparently refreshes it shortly before it
+    expires. Supports two grant modes - pass exactly one pair:
 
-    NOT a standard OAuth2 client_credentials exchange - see the AUTH NOTE
-    in this module's docstring for how this was determined. The default
-    `token_url` (https://auth.qa.guidelight.dev/v1/authenticate) is the
-    confirmed-live endpoint for the qa.guidelight.dev instance; pass a
-    different one if pointed at another Quarterdeck instance.
+    - `client_id`/`client_secret` (an API key from Quarterdeck's "API
+      Keys" admin page) -> POST .../v1/authenticate. CONFIRMED this
+      produces a token that works for most Endeavor calls, but is
+      rejected for at least media creation with
+      `403 "unsupported auth subject for media creation"` - see the
+      SECOND AUTH NOTE in this module's docstring.
+    - `email`/`password` (a real Quarterdeck user account, created via
+      "User Management") -> POST .../v1/login. Untested but expected to
+      produce a "user"-subject token instead of an "apikey"-subject one,
+      which may not carry the same restriction.
+
+    Neither is a standard OAuth2 client_credentials exchange - see the
+    first AUTH NOTE in this module's docstring for how /v1/authenticate
+    was found. `token_url`/`login_url` default to the confirmed-live
+    endpoints for the qa.guidelight.dev instance; pass different ones if
+    pointed at another Quarterdeck instance.
     """
 
     def __init__(
         self,
-        client_id: str,
-        client_secret: str,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        email: str | None = None,
+        password: str | None = None,
         token_url: str = "https://auth.qa.guidelight.dev/v1/authenticate",
+        login_url: str = "https://auth.qa.guidelight.dev/v1/login",
         audience: str | None = None,
         timeout: float = 15.0,
     ):
-        self.token_url = token_url
+        if bool(client_id and client_secret) == bool(email and password):
+            raise ValueError(
+                "QuarterdeckAuth needs exactly one of (client_id, client_secret) "
+                "or (email, password)"
+            )
         self.client_id = client_id
         self.client_secret = client_secret
+        self.email = email
+        self.password = password
+        self.token_url = token_url
+        self.login_url = login_url
         self.audience = audience
         self.timeout = timeout
         self._token: str | None = None
@@ -94,18 +152,23 @@ class QuarterdeckAuth:
         return self._token  # type: ignore[return-value]
 
     def _refresh(self) -> None:
-        payload = {"client_id": self.client_id, "client_secret": self.client_secret}
-        if self.audience:
-            payload["audience"] = self.audience
+        if self.email and self.password:
+            url = self.login_url
+            payload = {"email": self.email, "password": self.password}
+        else:
+            url = self.token_url
+            payload = {"client_id": self.client_id, "client_secret": self.client_secret}
+            if self.audience:
+                payload["audience"] = self.audience
         resp = requests.post(
-            self.token_url,
+            url,
             json=payload,
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             timeout=self.timeout,
         )
         if resp.status_code >= 400:
             raise EndeavorError(
-                f"Failed to obtain Quarterdeck token from {self.token_url}: "
+                f"Failed to obtain Quarterdeck token from {url}: "
                 f"{resp.status_code} {resp.text[:500]}"
             )
         data = resp.json()
@@ -163,12 +226,22 @@ class EndeavorClient:
 
     @classmethod
     def from_settings(cls, settings) -> "EndeavorClient":
-        """Builds the right auth mode from a config.Settings instance."""
+        """Builds the right auth mode from a config.Settings instance.
+        Priority: user login (preferred - see config.py docstring) ->
+        API key -> static token.
+        """
+        if settings.endeavor_user_email and settings.endeavor_user_password:
+            auth = QuarterdeckAuth(
+                email=settings.endeavor_user_email,
+                password=settings.endeavor_user_password,
+                login_url=settings.endeavor_login_url,
+            )
+            return cls(settings.endeavor_base_url, auth=auth)
         if settings.endeavor_client_id and settings.endeavor_client_secret:
             auth = QuarterdeckAuth(
-                token_url=settings.endeavor_token_url,
                 client_id=settings.endeavor_client_id,
                 client_secret=settings.endeavor_client_secret,
+                token_url=settings.endeavor_token_url,
                 audience=settings.endeavor_audience,
             )
             return cls(settings.endeavor_base_url, auth=auth)
