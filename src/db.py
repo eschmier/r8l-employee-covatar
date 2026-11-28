@@ -19,6 +19,32 @@ def get_conn(database_url: str):
         conn.close()
 
 
+# ---- style book cache (output of Task 1 - Extract style parameters) -----
+#
+# Task 1 processes the whole employee photo library in one call, so it is
+# not re-run per employee submission - it's run on demand by an HR admin
+# (see pages/2_HR_Admin.py) whenever the library changes, and the result
+# is cached here. Tasks 2-5 read the cached value as part of their
+# `context` input - see pipeline.py.
+
+def get_style_book(database_url: str) -> str | None:
+    with get_conn(database_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT style_book_text FROM style_book_cache WHERE id = 1")
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def set_style_book(database_url: str, style_book_text: str) -> None:
+    with get_conn(database_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO style_book_cache (id, style_book_text, updated_at)
+               VALUES (1, %s, now())
+               ON CONFLICT (id) DO UPDATE SET style_book_text = EXCLUDED.style_book_text,
+                                               updated_at = now()""",
+            (style_book_text,),
+        )
+
+
 # ---- drafts -----------------------------------------------------------
 
 def create_draft(database_url: str, employee_email: str, headshot_media_id: str) -> int:
@@ -46,18 +72,17 @@ def add_generation_round(
     draft_id: int,
     round_number: int,
     prompt_text: str,
-    testcase_id: str | None,
-    experiment_id: str | None,
-    generation_id: str | None,
-    output_media_id: str | None,
+    model: str | None = None,
 ) -> int:
+    """`model` is the Endeavor model slug that produced this round's
+    image (StepResult.model), kept only as a light audit trail - the
+    image itself lives in st.session_state until the draft is submitted
+    (see pages/1_Employee.py's session/cache rule)."""
     with get_conn(database_url) as conn, conn.cursor() as cur:
         cur.execute(
-            """INSERT INTO generation_rounds
-               (draft_id, round_number, prompt_text, endeavor_testcase_id,
-                endeavor_experiment_id, endeavor_generation_id, output_media_id)
-               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-            (draft_id, round_number, prompt_text, testcase_id, experiment_id, generation_id, output_media_id),
+            """INSERT INTO generation_rounds (draft_id, round_number, prompt_text, model)
+               VALUES (%s,%s,%s,%s) RETURNING id""",
+            (draft_id, round_number, prompt_text, model),
         )
         return cur.fetchone()[0]
 
@@ -70,9 +95,7 @@ def create_submission(
     selected_round_id: int,
     image_bytes: bytes,
     compare_report_text: str,
-    compare_experiment_id: str,
     validate_report_text: str,
-    validate_experiment_id: str,
     validate_verdict: str,
     validate_checks: dict[str, Any],
 ) -> int:
@@ -80,17 +103,14 @@ def create_submission(
         cur.execute(
             """INSERT INTO submissions
                (draft_id, selected_round_id, image_bytes, compare_report_text,
-                compare_experiment_id, validate_report_text, validate_experiment_id,
-                validate_verdict, validate_checks)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                validate_report_text, validate_verdict, validate_checks)
+               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (
                 draft_id,
                 selected_round_id,
                 image_bytes,
                 compare_report_text,
-                compare_experiment_id,
                 validate_report_text,
-                validate_experiment_id,
                 validate_verdict,
                 json.dumps(validate_checks),
             ),

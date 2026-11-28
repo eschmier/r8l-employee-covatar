@@ -1,137 +1,168 @@
 # Employee Avatar Studio
 
 A Streamlit app that lets employees generate, refine, and submit a custom
-avatar (from their real headshot) for HR approval, with every
-generate/compare/refine/validate step run through Rotational Endeavor
+avatar (from their real headshot) for HR approval. Every generate/
+compare/refine/validate step runs through Rotational Endeavor
 (`qa.guidelight.dev`), using the "Employee Avatar Generation Agent" built
-there (agent id `01M8AF75TT82ZQSTVHPJDWZGQT`).
+there (slug `employee-avatar-generation-agent`).
 
-## How it works
+## How it works - chained deployed-task endpoints (confirmed working)
 
-1. **Employee** uploads a headshot + a background prompt -> Endeavor
-   Task 2 ("Generate") produces the first avatar.
-2. Employee can **refine** any number of times (Task 4 "Refine"), always
+Endeavor has a "deploy once, invoke repeatedly" mechanism: each of the
+agent's 5 tasks has been deployed as a release, which exposes it at a
+stable, stateless endpoint:
+
+```
+POST https://qa.guidelight.dev/api/{agent_slug}/{task_slug}
+```
+
+Each call executes the latest deployed release in one HTTP round trip -
+no experiment creation, no draft/active status flip, no polling for a
+generation. `src/endeavor_client.py`'s `EndeavorClient.invoke_task()`
+wraps this, and `src/pipeline.py`'s `AvatarPipeline` chains the 5 tasks
+together so each step's output (image or text) becomes the next step's
+input:
+
+| Step | Task slug | Input | Output |
+|---|---|---|---|
+| T1 Extract style | `extract-style-parameters-from-the-current-employee-library` | library photos (image only) | style book (text) |
+| T2 Generate | `generate-initial-employee-avatar` | headshot + text (prompt + style book) | avatar (image) |
+| T3 Compare | `compare-avatar-against-library-standards` | avatar + text (style book) | comparison notes (text) |
+| T4 Refine | `refine-avatar-for-final-output` | avatar + text (style book + notes) | refined avatar (image) |
+| T5 Validate | `validate-avatar-for-safe-and-appropriate-use` | avatar + text | PUBLISH / DO NOT PUBLISH verdict (text) |
+
+App flow:
+
+1. **Employee** uploads a headshot + a background prompt -> **T2 Generate**
+   produces the first avatar.
+2. Employee can **refine** any number of times (**T4 Refine**), always
    against the same headshot. Uploading a *new* headshot clears the
-   entire draft and starts over - this is enforced in the UI, not just a
-   suggestion.
+   entire draft and starts over - enforced in the UI.
 3. When happy, the employee clicks **"Use this as my final avatar"**,
-   which runs two more Endeavor steps automatically:
-   - Task 3 **"Compare"** - a style-compliance report (informational).
-   - Task 5 **"Validate"** - a hard safety/IP gate (workplace-appropriate,
-     no identity distortion/artifacts, no copyrighted IP). If this fails,
-     the submission is blocked in the UI and the employee must refine or
-     restart - it never reaches HR.
+   which chains three more calls automatically, each one's output feeding
+   the next: **T3 Compare** (style-compliance notes) -> **T4 Refine**
+   (one more pass addressing those notes) -> **T5 Validate** (a hard
+   safety/IP gate: workplace-appropriate, no identity distortion/
+   artifacts, no copyrighted IP). If Validate fails, the submission is
+   blocked in the UI and the employee must refine or restart - it never
+   reaches HR.
 4. A passing avatar is stored as a **submission** and shows up in the
    **HR Admin** queue, where a small fixed team of HR reviewers (username
    + password) approves or rejects it, with full visibility into both
    the compare and validate reports.
+5. **T1 Extract style** is *not* run per employee request - it processes
+   the whole photo library in one call, so it's expensive/slow and only
+   needs re-running when the library changes. HR Admin has a "Refresh
+   style book from library" control that runs it on demand and caches
+   the result (`style_book_cache` table); T2/T3/T4 all read that cached
+   value as part of their input.
+
+## Request/response shape (confirmed empirically against qa.guidelight.dev)
+
+Request body:
+```json
+{
+  "context": "free text - OMIT this key entirely for an image-only task",
+  "attachments": [
+    {"content_type": "image/png", "data": "<base64-encoded bytes>"}
+  ]
+}
+```
+Including `"context"` (even as `""`) on a task whose input is Image-only
+makes Endeavor infer a Text input and reject the call with `"input
+modality Text is not supported by the task"` - so `invoke_task()` only
+adds the key when `context` is truthy.
+
+Response is **either**:
+- plain JSON (`Content-Type: application/json`) when the task's output is
+  text only - top-level keys include `usage`, `model`, `output` (the
+  text), `outcome`, etc.
+- `multipart/form-data` when the output includes an image - exactly two
+  parts: `output` (the same JSON, minus a top-level text `output` field)
+  and `image` (raw binary bytes, `Content-Type: application/octet-stream`
+  regardless of the real format - the actual mime type has to be read out
+  of the JSON part's action trace; empirically it's always `image/jpeg`
+  even when the *input* was `image/png`, since Endeavor's image model
+  re-encodes). `endeavor_client._parse_multipart_response` handles this
+  with the stdlib `email` parser.
+
+Auth is the same `bearerAuth` scheme as every other Endeavor v2 endpoint
+(confirmed against the OpenAPI spec) - see the auth section below.
 
 ## Auth: how Quarterdeck tokens are obtained
 
-Endeavor expects a Quarterdeck bearer JWT, and Quarterdeck issues those
-from an API key (a `client_id`/`client_secret` pair, created at
-`auth.qa.guidelight.dev/apikeys` -> "Create API Key"). This is **not** a
-standard OAuth2 `client_credentials` exchange:
+Endeavor expects a Quarterdeck bearer JWT. This is **not** a standard
+OAuth2 `client_credentials` exchange - Quarterdeck's OIDC discovery
+document advertises `/v1/reauthenticate` as the token endpoint, but that
+path actually requires a `refresh_token` (it's for renewing a token you
+already have, not the initial exchange). The real initial-exchange
+endpoints, both confirmed live:
 
-- Quarterdeck's own OIDC discovery document
-  (`/.well-known/openid-configuration`) advertises `token_endpoint` as
-  `/v1/reauthenticate` - but that path actually requires a
-  `refresh_token` (confirmed: `400 "missing refresh_token: this field is
-  required"`). It's only for renewing a token you already have.
-- The real initial-exchange endpoint, confirmed live (a bogus
-  `client_id`/`client_secret` pair got a clean `401 "login failed, please
-  check your credentials"` rather than a 404 or validation error), is:
-  ```
-  POST https://auth.qa.guidelight.dev/v1/authenticate
-  {"client_id": "...", "client_secret": "..."}
-  ```
-  `src/endeavor_client.py`'s `QuarterdeckAuth` already targets this and
-  is the default when `ENDEAVOR_CLIENT_ID`/`ENDEAVOR_CLIENT_SECRET` are
-  set.
-- **Still unverified**: the exact field names in a *successful* response
-  (what the token and its expiry are called) - only the failure path was
-  confirmed, since no real key was available while wiring this up.
-  `QuarterdeckAuth._refresh` tries a few common field-name variants; if
-  `scripts/smoke_test.py` fails with "no recognizable token field", print
-  the raw response and adjust the field names there.
-
-## API keys can't do everything - use a real user login instead (CONFIRMED FIX)
-
-Confirmed live: an API-key-issued token works for creating test cases,
-experiments, etc., but is **rejected for media creation** (i.e.
-uploading an employee's headshot) with:
 ```
-403 {"success":false,"error":"unsupported auth subject for media creation"}
+POST https://auth.qa.guidelight.dev/v1/authenticate   {"client_id", "client_secret"}
+POST https://auth.qa.guidelight.dev/v1/login          {"email", "password"}
 ```
-This isn't a permissions setting to fix - Quarterdeck's own "API Keys"
-admin page states "Permissions are not yet defined and are coming soon.
-All API keys created now will have full permissions to access the API,"
-yet the request is still rejected by auth *subject type* (`apikey` vs
-`user`).
 
-**Fix, confirmed working**: use a real Quarterdeck user account instead
-of an API key - set `ENDEAVOR_USER_EMAIL`/`ENDEAVOR_USER_PASSWORD`.
-`EndeavorClient.from_settings` prefers this mode automatically when both
-are set (see `src/config.py`). Tested directly: a user-subject token
-(obtained via `POST /v1/login`) successfully uploaded media
-(`201 Created`), where the same call with an API-key token got the 403
-above.
+`src/endeavor_client.py`'s `QuarterdeckAuth` supports both.
+
+## Use a real user login, not an API key (CONFIRMED FIX)
+
+An API-key-issued token (`/v1/authenticate`) works for most calls but is
+**rejected for media creation** with `403 "unsupported auth subject for
+media creation"` - Endeavor hard-restricts some actions to a `user` auth
+subject, independent of any permission scope (confirmed: Quarterdeck's
+own "API Keys" page says all keys get full permissions, yet this is still
+rejected by subject type).
+
+**Fix, confirmed working**: use a real Quarterdeck user account instead -
+set `ENDEAVOR_USER_EMAIL`/`ENDEAVOR_USER_PASSWORD`.
+`EndeavorClient.from_settings` prefers this mode automatically (see
+`src/config.py`). A user-subject token (via `POST /v1/login`) uploads
+media successfully (`201 Created`) where an API-key token gets the 403
+above, and the same mode is used for the task-execution calls throughout
+this app.
 
 Two things to know about creating that account:
-- Quarterdeck's "User Management" admin page is currently **broken**
-  (blank page, no working destination) - create the account directly
-  via the API instead: `POST /v1/users` with `{"email", "password",
-  "name"}` (email + password required).
+- Quarterdeck's "User Management" admin page can be broken in some
+  instances (blank page) - if so, create the account directly via the
+  API instead: `POST /v1/users` with `{"email", "password", "name"}`.
 - A newly-created account needs **email verification** before
-  `/v1/login` will work - until then you'll get `401 "please check your
-  email to verify your account before logging in"`.
-
-## Known open question (NOT fixed by the user-login workaround above)
-
-`src/endeavor_client.py`'s `trigger_run()` is still unresolved - and
-this is a *separate* problem from the media-creation one above, already
-ruled out as having the same cause. Every attempt to flip an
-experiment's status from `draft` to `active` via the documented
-`PATCH`/`PUT` endpoints was rejected as read-only
-(`422 "read-only status: this field cannot be modified by the user"`),
-and the one endpoint that looked like a plausible trigger (`GET
-/v2/experiments/{id}/status`) was rejected with `"this endpoint is only
-available to user interface requests."` This was tested with **both**
-auth subject types, including a real user-subject bearer token sent via
-an explicit `Authorization` header (not a browser cookie) - status
-stayed `"draft"` either way. So switching auth type, which fixed media
-creation, does **not** fix this. The real trigger mechanism the
-browser's "Run Experiment" button uses is still unknown. **The very
-first thing to do once you have working credentials is run
-`python -m scripts.smoke_test`** (see below) and watch whether
-`trigger_run` succeeds - but expect it to keep failing until whoever
-administers your Endeavor instance can explain the actual mechanism
-(ask specifically: "how does a bearer-token client start an experiment
-run programmatically?").
+  `/v1/login` will work.
+- `/v1/login` additionally requires `Origin`/`Referer` headers (a CSRF/
+  trusted-origin check) that a bare server-to-server POST doesn't send
+  automatically - `QuarterdeckAuth._refresh` adds them explicitly.
 
 ## Setup
 
 1. **Python deps**: `pip install -r requirements.txt`
-2. **Database**: create a Neon Postgres database, then run the migration:
+2. **Database**: create a Neon Postgres database, then run both
+   migrations in order:
    ```
    psql "$DATABASE_URL" -f migrations/001_init.sql
+   psql "$DATABASE_URL" -f migrations/002_deployed_task_pipeline.sql
    ```
 3. **Secrets**: copy `.streamlit/secrets.toml.example` to
    `.streamlit/secrets.toml` and fill in:
-   - `ENDEAVOR_CLIENT_ID` / `ENDEAVOR_CLIENT_SECRET` - from an API key
-     created at `auth.qa.guidelight.dev/apikeys` (preferred), OR
-     `ENDEAVOR_TOKEN` - a static bearer token (simpler, expires)
+   - `ENDEAVOR_USER_EMAIL` / `ENDEAVOR_USER_PASSWORD` (preferred - see
+     above), OR `ENDEAVOR_CLIENT_ID` / `ENDEAVOR_CLIENT_SECRET`, OR
+     `ENDEAVOR_TOKEN`
    - `DATABASE_URL` - your Neon connection string
-   - (the `ENDEAVOR_*_ID` values are already filled in with this app's
-     agent/task ids - only change them if the Endeavor-side tasks are
-     rebuilt under different ids)
-4. **Seed an HR admin account** (one-time, per reviewer):
+   - the `ENDEAVOR_AGENT_SLUG` / `ENDEAVOR_TASK_*_SLUG` values already
+     default to this app's deployed agent/tasks - only set them if the
+     Endeavor-side tasks are rebuilt under different slugs
+4. **Seed an HR admin account** (one-time, per reviewer) - or just open
+   the HR Admin page once deployed, which offers a one-time self-service
+   setup form if no admin account exists yet:
    ```
    python -c "from src.auth import seed_hr_admin; seed_hr_admin('<DATABASE_URL>', '<username>', '<temp-password>', '<Display Name>')"
    ```
 5. **Smoke test**: `python -m scripts.smoke_test` - confirms auth works
-   and checks the run-trigger open question above.
+   and that the deployed Generate task can actually be invoked end to end.
 6. **Run locally**: `streamlit run app.py`
+7. **Seed the style book** (HR Admin page -> "Refresh style book from
+   library", upload the employee photo library) before the first real
+   employee request - otherwise Generate/Compare/Refine fall back to a
+   generic built-in style book baked into `pages/1_Employee.py`.
 
 ## Deploying on Streamlit Community Cloud
 
@@ -147,13 +178,14 @@ run programmatically?").
 ## Repo layout
 
 ```
-app.py                     entry point / landing page
-pages/1_Employee.py        employee generate/refine/submit flow
-pages/2_HR_Admin.py        HR review queue
-src/config.py              reads secrets/env vars
-src/endeavor_client.py      Endeavor REST API wrapper
-src/pipeline.py            the 4 validated prompts/models, wired to Endeavor tasks
-src/db.py                   Neon/Postgres access
-src/auth.py                 employee email validation + HR bcrypt auth
-migrations/001_init.sql     Postgres schema
+app.py                                   entry point / landing page
+pages/1_Employee.py                      employee generate/refine/submit flow
+pages/2_HR_Admin.py                      HR review queue + style book refresh
+src/config.py                            reads secrets/env vars
+src/endeavor_client.py                   Endeavor REST API wrapper (invoke_task = the whole pipeline mechanism)
+src/pipeline.py                          chains the 5 deployed tasks together
+src/db.py                                Neon/Postgres access
+src/auth.py                              employee email validation + HR bcrypt auth
+migrations/001_init.sql                  Postgres schema
+migrations/002_deployed_task_pipeline.sql  schema changes for the deployed-task architecture
 ```

@@ -51,11 +51,18 @@ class Settings:
     endeavor_token_url: str | None
     endeavor_login_url: str | None
     endeavor_audience: str | None
-    agent_id: str
-    task_generate_id: str
-    task_compare_id: str
-    task_refine_id: str
-    task_validate_id: str
+    # Agent + task slugs for the deployed-release "task execution"
+    # endpoints (POST /api/{agent_slug}/{task_slug}) - see
+    # endeavor_client.EndeavorClient.invoke_task and pipeline.py. These are
+    # the SLUGS Endeavor assigned, not the internal task ids - confirmed
+    # live against qa.guidelight.dev's "Employee Avatar Generation Agent",
+    # where all 5 tasks are deployed (status: Live).
+    agent_slug: str
+    task_extract_slug: str
+    task_generate_slug: str
+    task_compare_slug: str
+    task_refine_slug: str
+    task_validate_slug: str
     database_url: str
 
 
@@ -98,10 +105,16 @@ def load_settings() -> Settings:
         endeavor_token_url=token_url,
         endeavor_login_url=login_url,
         endeavor_audience=audience,
-        agent_id=_get("ENDEAVOR_AGENT_ID", "01M8AF75TT82ZQSTVHPJDWZGQT"),
-        task_generate_id=_get("ENDEAVOR_TASK_GENERATE_ID", "01M8AF7Y91AFTQF23JCGDEK4KY"),
-        task_compare_id=_get("ENDEAVOR_TASK_COMPARE_ID", "01M8F79X1FNB5Z16C7GXVQHMRS"),
-        task_refine_id=_get("ENDEAVOR_TASK_REFINE_ID", "01M8AF7Y9KT1HHMASB7HKXW80V"),
-        task_validate_id=_get("ENDEAVOR_TASK_VALIDATE_ID", "01M8F83371XPYQA6XCAQ8S5PV1"),
+        agent_slug=_get("ENDEAVOR_AGENT_SLUG", "employee-avatar-generation-agent"),
+        task_extract_slug=_get(
+            "ENDEAVOR_TASK_EXTRACT_SLUG",
+            "extract-style-parameters-from-the-current-employee-library",
+        ),
+        task_generate_slug=_get("ENDEAVOR_TASK_GENERATE_SLUG", "generate-initial-employee-avatar"),
+        task_compare_slug=_get("ENDEAVOR_TASK_COMPARE_SLUG", "compare-avatar-against-library-standards"),
+        task_refine_slug=_get("ENDEAVOR_TASK_REFINE_SLUG", "refine-avatar-for-final-output"),
+        task_validate_slug=_get(
+            "ENDEAVOR_TASK_VALIDATE_SLUG", "validate-avatar-for-safe-and-appropriate-use"
+        ),
         database_url=database_url,
     )

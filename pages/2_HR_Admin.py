@@ -16,6 +16,8 @@ import streamlit as st
 from src import db
 from src.auth import hash_password, is_valid_email, verify_hr_login
 from src.config import load_settings
+from src.endeavor_client import EndeavorClient, EndeavorError
+from src.pipeline import AvatarPipeline
 
 st.set_page_config(page_title="HR Review", page_icon="🗂️")
 st.title("HR review queue")
@@ -81,6 +83,44 @@ with st.expander("Add another HR reviewer"):
                 settings.database_url, add_username.strip(), hash_password(add_password), add_display_name.strip()
             )
             st.success(f"Added {add_display_name} ({add_username}). Share the temporary password with them directly.")
+
+with st.expander("Refresh style book from library (Task 1)"):
+    st.markdown(
+        "Runs Task 1 (Extract style parameters) against every photo you "
+        "upload here, and caches the result. Tasks 2-5 (generate/compare/"
+        "refine/validate) read this cached style book for every employee "
+        "request, so re-run this whenever the reference library changes."
+    )
+    current = db.get_style_book(settings.database_url)
+    if current:
+        with st.expander("Current cached style book"):
+            st.text(current)
+    else:
+        st.info("No style book cached yet - employee requests are using a built-in fallback.")
+
+    library_files = st.file_uploader(
+        "Employee library photos (select all of them)",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key="library_files",
+    )
+    if st.button("Refresh style book", disabled=not library_files):
+        try:
+            with st.spinner(f"Analyzing {len(library_files)} images via Endeavor..."):
+                client = EndeavorClient.from_settings(settings)
+                pipeline = AvatarPipeline(client, settings)
+                images = [(f.getvalue(), f.type or "image/jpeg") for f in library_files]
+                result = pipeline.extract_style_book(images)
+                if not result.succeeded or not result.output_text:
+                    st.error(f"Style extraction did not succeed (outcome: {result.outcome}).")
+                else:
+                    db.set_style_book(settings.database_url, result.output_text)
+                    st.success("Style book refreshed and cached.")
+                    st.rerun()
+        except EndeavorError as e:
+            st.error(f"Endeavor error: {e}")
+        except Exception as e:
+            st.error(f"Unexpected error: {e}")
 
 st.divider()
 

@@ -1,32 +1,61 @@
 """Thin wrapper around the Endeavor REST API.
 
-Endeavor (as of v1.7.0) has no one-shot "generate" endpoint. Every
-generation goes through: create a test case -> create a draft experiment
--> configure it (modality/prompts/model) -> attach the test case ->
-trigger the run -> poll until it reaches a terminal status -> read the
-resulting generation(s).
+CONFIRMED, WORKING ARCHITECTURE (replaces the old experiment/testcase/
+trigger-run/poll approach entirely): every task in the
+"Employee Avatar Generation Agent" has been deployed once as a release,
+which exposes it at a stable "task execution" endpoint:
 
-IMPORTANT / STILL UNRESOLVED: the exact call that flips an experiment
-from "draft" to "active" (i.e. actually starts generation) could not be
-found, even after trying both auth subject types with a real bearer
-token in the Authorization header (not just a browser cookie):
-  - An "apikey"-subject token: PUT/PATCH with a full valid body returns
-    200 but does nothing (status stays "draft"); including "status" in
-    the body is always rejected with
-    `422 "read-only status: this field cannot be modified by the user"`;
-    and GET /v2/experiments/{id}/status was rejected with
-    `"this endpoint is only available to user interface requests"`.
-  - A real "user"-subject token (via QuarterdeckAuth's email/password
-    mode - see SECOND AUTH NOTE below): confirmed this does NOT change
-    the outcome. A full valid PUT with an explicit `Authorization:
-    Bearer <user-token>` header (not a cookie) still leaves status at
-    "draft" after waiting. So this is not the same restriction as the
-    media-creation one below - switching auth subject type does not fix
-    it, and the actual trigger mechanism the browser's "Run Experiment"
-    button uses is still unknown. `self_test()` below still checks this
-    first, but expect it to keep failing until Endeavor's maintainers
-    explain the real mechanism (ask specifically: "how does a bearer-
-    token client start an experiment run?").
+    POST https://{base_url}/api/{agent_slug}/{task_slug}
+
+This "executes the latest deployed release" directly - one HTTP call in,
+one result out. No experiment creation, no draft/active status flip, no
+polling for a generation. This is what `invoke_task()` below calls, and
+`pipeline.py` chains five of these calls together (the output image or
+text of one step becomes the input of the next), per the project's
+instruction to "chain together deployed task API endpoints."
+
+Request shape (confirmed empirically against qa.guidelight.dev):
+
+    {
+      "context": "<free text>",       # OMIT this key entirely for a
+                                        # task whose input_modality is
+                                        # Image-only - including it (even
+                                        # as "") makes Endeavor infer a
+                                        # Text input and fail with
+                                        # "input modality Text is not
+                                        # supported by the task".
+      "attachments": [
+        {"content_type": "image/png", "data": "<base64-encoded bytes>"}
+      ]
+    }
+
+Response shape - TWO possible forms depending on whether the task
+produces an image:
+
+  - Plain JSON (Content-Type: application/json) when the task's output
+    is text only (e.g. the style-extraction and compare/validate tasks).
+    Top-level keys include: usage, model, output (the text), mime_type,
+    capabilities, actions, started, finished, outcome, Attachments.
+
+  - multipart/form-data (Content-Type: multipart/form-data; boundary=...)
+    when the task's output includes an image (generate/refine). Exactly
+    two parts:
+      - part name="output": the same JSON object as above, minus a
+        top-level "output" text field (mime_type is "").
+      - part name="image": raw binary image bytes, Content-Type
+        application/octet-stream (NOT the real image mime type - that
+        has to be read out of the "output" part's trace instead; see
+        `_guess_output_image_content_type`). Empirically this is
+        image/jpeg even when the *input* headshot was image/png -
+        Endeavor's image model re-encodes to JPEG.
+
+Auth: this endpoint uses the same `bearerAuth` scheme as every other
+Endeavor v2 endpoint (confirmed against the OpenAPI spec), so the
+existing QuarterdeckAuth / Authorization: Bearer flow below is reused
+as-is. As with media creation, use the user-login auth mode (not an
+API-key token) - that was the confirmed fix for a similar auth-subject
+restriction elsewhere in this API, and the user-login mode is already
+the default in config.py/from_settings.
 
 AUTH NOTE: Quarterdeck (Rotational's shared auth service, which issues
 the bearer JWTs Endeavor expects) does NOT use a standard OAuth2
@@ -34,56 +63,23 @@ client_credentials token endpoint. Confirmed directly against
 auth.qa.guidelight.dev: its OIDC discovery document
 (`/.well-known/openid-configuration`) advertises `token_endpoint` as
 `/v1/reauthenticate`, but that path actually requires a `refresh_token`
-(400 "missing refresh_token: this field is required") - it's only for
-renewing a token you already have, not for the initial exchange. The
-real initial-exchange endpoint, confirmed live (a bogus client_id/secret
-pair got a clean 401 "login failed, please check your credentials"
-rather than a 404 or validation error), is:
+- it's only for renewing a token you already have, not for the initial
+exchange. The real initial-exchange endpoints are:
 
-    POST https://auth.qa.guidelight.dev/v1/authenticate
-    {"client_id": "...", "client_secret": "..."}
+    POST https://auth.qa.guidelight.dev/v1/authenticate   (client_id/secret)
+    POST https://auth.qa.guidelight.dev/v1/login           (email/password)
 
-QuarterdeckAuth below targets this endpoint. The exact shape of a
-*successful* response (field names for the token and its expiry) was
-not verified empirically - only the failure path was, since no real
-credentials were available while wiring this up. `_refresh()` below
-checks a few common field-name variants; if it raises a KeyError-style
-EndeavorError after a 200 response, print the raw response body and
-adjust the field names there.
-
-SECOND AUTH NOTE - API keys can't do everything: confirmed live that an
-API-key-issued token (via /v1/authenticate above) gets rejected on
-POST /v2/media with `403 "unsupported auth subject for media creation"`.
-This is not a permissions-configuration problem - Quarterdeck's own "API
-Keys" admin page states "Permissions are not yet defined and are coming
-soon. All API keys created now will have full permissions to access the
-API," yet this specific action is still rejected by subject type. So
-Endeavor appears to hard-restrict certain write actions (media creation,
-and possibly the experiment-run trigger - see the first module docstring
-above) to a "user" auth subject, excluding "apikey" subjects entirely,
-independent of any permission scope.
-
-CONFIRMED FIX for media creation: QuarterdeckAuth also supports real
-user login (POST /v1/login with {"email", "password"}), which produces
-a "user"-subject token. Tested directly: a user-subject token
-successfully uploaded media (`201 Created`) through POST /v2/media,
-where an apikey-subject token got the 403 above. Construct
-QuarterdeckAuth with `email`/`password` instead of
-`client_id`/`client_secret` to use this path - this is what
-config.py/from_settings prefer by default. This needs a real Quarterdeck
-user account; Quarterdeck's own "User Management" admin page is
-currently broken (blank page, no working link to it), so the account
-has to be created directly via `POST /v1/users` (email + password
-required) instead - and note newly-created accounts require email
-verification before /v1/login will succeed (401 "please check your
-email to verify your account before logging in" until that happens).
-
-This fix is scoped to media creation only - it does NOT resolve the
-run-trigger question above; that was tested separately with the same
-kind of token and still fails.
+QuarterdeckAuth below supports both; `/v1/login` additionally requires
+Origin/Referer headers (a CSRF/trusted-origin check) that a bare
+server-to-server POST doesn't send automatically - `_refresh()` adds
+them explicitly.
 """
 from __future__ import annotations
 
+import base64
+import email
+import email.policy
+import json
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -104,18 +100,11 @@ class QuarterdeckAuth:
       Keys" admin page) -> POST .../v1/authenticate. CONFIRMED this
       produces a token that works for most Endeavor calls, but is
       rejected for at least media creation with
-      `403 "unsupported auth subject for media creation"` - see the
-      SECOND AUTH NOTE in this module's docstring.
-    - `email`/`password` (a real Quarterdeck user account, created via
-      "User Management") -> POST .../v1/login. Untested but expected to
-      produce a "user"-subject token instead of an "apikey"-subject one,
-      which may not carry the same restriction.
-
-    Neither is a standard OAuth2 client_credentials exchange - see the
-    first AUTH NOTE in this module's docstring for how /v1/authenticate
-    was found. `token_url`/`login_url` default to the confirmed-live
-    endpoints for the qa.guidelight.dev instance; pass different ones if
-    pointed at another Quarterdeck instance.
+      `403 "unsupported auth subject for media creation"`.
+    - `email`/`password` (a real Quarterdeck user account) ->
+      POST .../v1/login. CONFIRMED this produces a "user"-subject token
+      that is not subject to the apikey restriction above, and is the
+      preferred mode (see config.py).
     """
 
     def __init__(
@@ -161,16 +150,10 @@ class QuarterdeckAuth:
             if self.audience:
                 payload["audience"] = self.audience
 
-        # NEEDED for /v1/login (not reproduced for /v1/authenticate, but
-        # harmless to send either way): a bare server-to-server POST with
+        # CONFIRMED NEEDED for /v1/login: a bare server-to-server POST with
         # no Origin/Referer gets 403 "csrf verification failed for
-        # request". Confirmed the cause isn't cookies/session - the same
-        # call from a browser succeeds even with credentials explicitly
-        # stripped out - which points at Origin/Referer (a real browser
-        # attaches these automatically; `requests` does not unless told
-        # to). Adding them here is the best next attempt, not yet
-        # confirmed to fully resolve it - if this specific error persists
-        # after deploying, that's the thing to re-examine.
+        # request". A real browser attaches these automatically; `requests`
+        # does not unless told to.
         origin = "/".join(url.split("/")[:3])  # scheme://host from the full URL
         resp = requests.post(
             url,
@@ -189,9 +172,6 @@ class QuarterdeckAuth:
                 f"{resp.status_code} {resp.text[:500]}"
             )
         data = resp.json()
-        # Field names for a *successful* response weren't verified against
-        # a real key while wiring this up - try the common variants rather
-        # than hard-failing on the first mismatch.
         token = data.get("access_token") or data.get("token") or data.get("accessToken")
         if not token:
             raise EndeavorError(
@@ -205,18 +185,64 @@ class QuarterdeckAuth:
 
 
 @dataclass
-class ExperimentSpec:
-    """Everything needed to configure and run one experiment."""
+class Attachment:
+    """One binary attachment to send to, or received from, a deployed
+    task endpoint."""
 
-    name: str
-    description: str
-    system_prompt: str
-    user_prompt_template: str  # must contain "{{ .context }}"
-    model_id: str
-    input_modality: list[str]
-    output_modality: list[str]
-    input_context_type: str
-    output_types: list[str]
+    data: bytes
+    content_type: str
+
+
+@dataclass
+class TaskExecutionResult:
+    """Normalized result of invoking one deployed task endpoint."""
+
+    outcome: str | None
+    output_text: str | None
+    output_image: bytes | None
+    output_image_content_type: str | None
+    usage: dict[str, Any] | None
+    model: str | None
+    raw: dict[str, Any]
+
+    @property
+    def succeeded(self) -> bool:
+        return self.outcome == "succeeded"
+
+
+def _guess_output_image_content_type(meta: dict[str, Any]) -> str:
+    """The "image" multipart part always comes back as
+    Content-Type: application/octet-stream, which doesn't tell us the
+    real image format. The real mime type IS present, though, buried in
+    the action trace's `generation_response` event. Falls back to
+    image/jpeg (what every generate/refine call has produced so far)
+    if that can't be found."""
+    for action in meta.get("actions") or []:
+        if action.get("type") != "generation_response":
+            continue
+        for att in action.get("attachments") or []:
+            ct = att.get("content_type")
+            if ct and ct.startswith("image/"):
+                return ct
+    return "image/jpeg"
+
+
+def _parse_multipart_response(content_type: str, body: bytes) -> dict[str, bytes]:
+    """Parses a multipart/form-data HTTP response body into
+    {part_name: raw_bytes}, using the stdlib email parser (a standard
+    trick: MIME multipart is MIME multipart whether it came from SMTP or
+    HTTP - constructing a fake message with the right Content-Type
+    header lets `email` do the boundary-splitting for us)."""
+    header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode()
+    msg = email.message_from_bytes(header_bytes + body, policy=email.policy.default)
+    parts: dict[str, bytes] = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="Content-Disposition")
+        if name is None:
+            continue
+        payload = part.get_payload(decode=True)
+        parts[name] = payload if payload is not None else b""
+    return parts
 
 
 class EndeavorClient:
@@ -286,26 +312,97 @@ class EndeavorClient:
         return resp
 
     def self_test(self) -> dict[str, Any]:
-        """Call this once at app startup. Confirms the token is valid and,
-        critically, checks whether a trigger-style endpoint is reachable
-        with a real bearer token (see module docstring)."""
+        """Call this once at app startup to confirm the token is valid."""
         me = self._request("GET", "/v2/notifications")
         return {"token_valid": me.status_code == 200}
 
-    # ---- media --------------------------------------------------------
+    # ---- deployed task execution (the whole pipeline runs through this) ---
+
+    def invoke_task(
+        self,
+        agent_slug: str,
+        task_slug: str,
+        *,
+        context: str | None = None,
+        attachments: list[Attachment] | None = None,
+        timeout: float | None = None,
+    ) -> TaskExecutionResult:
+        """Executes the latest deployed release of one task, in one HTTP
+        call. This is the confirmed replacement for the old
+        create-testcase/create-experiment/configure/attach/trigger/poll
+        sequence - every task in this agent is already deployed, so this
+        is all that's needed.
+
+        `context` is free text (e.g. the background prompt, or a style
+        book reference, or both concatenated). Pass None (not "") for a
+        task whose input is image-only - CONFIRMED that even an empty
+        string makes Endeavor infer a Text input and reject the call
+        with "input modality Text is not supported by the task".
+        """
+        payload: dict[str, Any] = {}
+        if context:
+            payload["context"] = context
+        if attachments:
+            payload["attachments"] = [
+                {
+                    "content_type": att.content_type,
+                    "data": base64.b64encode(att.data).decode("ascii"),
+                }
+                for att in attachments
+            ]
+
+        resp = self._request(
+            "POST",
+            f"/api/{agent_slug}/{task_slug}",
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=timeout or self.timeout,
+        )
+
+        content_type = resp.headers.get("Content-Type", "")
+        if content_type.startswith("multipart/"):
+            parts = _parse_multipart_response(content_type, resp.content)
+            if "output" not in parts:
+                raise EndeavorError(
+                    f"POST /api/{agent_slug}/{task_slug} returned multipart data "
+                    f"with no 'output' part (parts found: {list(parts)})"
+                )
+            meta = json.loads(parts["output"])
+            image_bytes = parts.get("image")
+            image_content_type = (
+                _guess_output_image_content_type(meta) if image_bytes else None
+            )
+            return TaskExecutionResult(
+                outcome=meta.get("outcome"),
+                output_text=meta.get("output"),
+                output_image=image_bytes,
+                output_image_content_type=image_content_type,
+                usage=meta.get("usage"),
+                model=(meta.get("model") or {}).get("slug"),
+                raw=meta,
+            )
+
+        meta = resp.json()
+        return TaskExecutionResult(
+            outcome=meta.get("outcome"),
+            output_text=meta.get("output"),
+            output_image=None,
+            output_image_content_type=None,
+            usage=meta.get("usage"),
+            model=(meta.get("model") or {}).get("slug"),
+            raw=meta,
+        )
+
+    # ---- media (still useful for permanently storing library reference
+    # images / final published avatars - NOT needed for the per-request
+    # attachments above, which are sent inline as base64) --------------
 
     def upload_media(self, name: str, content_type: str, file_bytes: bytes) -> str:
-        """Uploads an image (e.g. a new employee headshot) to Endeavor's
-        media library. Returns the new media id.
-
-        CONFIRMED against a real server: despite the OpenAPI schema
-        (MediaCreate) declaring the request as `application/json` with a
-        `file` field of format `binary`, a JSON body with a base64 string
-        was rejected with `422 "missing file: this field is required"` -
-        it actually wants a genuine multipart/form-data upload. Do not set
-        a Content-Type header here; `requests` sets the correct
-        multipart boundary automatically when `files=` is used.
-        """
+        """Uploads an image to Endeavor's media library. Returns the new
+        media id. CONFIRMED this needs true multipart/form-data (not a
+        JSON body with base64), and needs a user-subject bearer token
+        (an apikey-subject token is rejected with
+        `403 "unsupported auth subject for media creation"`)."""
         resp = self._request(
             "POST",
             "/v2/media",
@@ -314,121 +411,6 @@ class EndeavorClient:
         )
         return resp.json()["id"]
 
-    # ---- test cases -----------------------------------------------------
-
-    def create_testcase(
-        self,
-        task_id: str,
-        title: str,
-        context: str,
-        context_type: str,
-        input_modality: list[str],
-        attachment_media_ids: list[str],
-    ) -> dict[str, str]:
-        """Returns {"id": top-level test case id, "version_id": latest version id}."""
-        payload = {
-            "task_id": task_id,
-            "title": title,
-            "input_modality": input_modality,
-            "context_type": context_type,
-            "context": context,
-            "attachments": attachment_media_ids,
-        }
-        resp = self._request(
-            "POST",
-            "/v2/testcases",
-            json=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        data = resp.json()
-        return {"id": data["id"], "version_id": data["latest"]["id"]}
-
-    # ---- experiments ------------------------------------------------------
-
-    def create_experiment(self, task_id: str, name: str, description: str) -> str:
-        resp = self._request(
-            "POST",
-            f"/v2/tasks/{task_id}/experiments",
-            json={"name": name, "description": description},
-            headers={"Content-Type": "application/json"},
-        )
-        return resp.json()["id"]
-
-    def configure_experiment(self, experiment_id: str, spec: ExperimentSpec) -> None:
-        payload = {
-            "context_type": spec.input_context_type,
-            "input_types": [spec.input_context_type],
-            "input_modality": spec.input_modality,
-            "output_types": spec.output_types,
-            "output_modality": spec.output_modality,
-            "model_id": spec.model_id,
-            "renderer": "go",
-            "prompts": [
-                {"index": 0, "role": "system", "template": spec.system_prompt},
-                {"index": 1, "role": "user", "template": spec.user_prompt_template},
-            ],
-        }
-        self._request(
-            "PATCH",
-            f"/v2/experiments/{experiment_id}",
-            json=payload,
-            headers={"Content-Type": "application/json"},
-        )
-
-    def attach_testcase(self, experiment_id: str, testcase_version_id: str) -> None:
-        self._request(
-            "POST",
-            f"/v2/experiments/{experiment_id}/testcases",
-            json={"testcase_ids": [testcase_version_id]},
-            headers={"Content-Type": "application/json"},
-        )
-
-    def trigger_run(self, experiment_id: str) -> None:
-        """UNVERIFIED - see module docstring. Tries PUT with status=active
-        first (what the browser's "Run Experiment" button appears to
-        eventually cause server-side); falls back to raising a clear error
-        so the caller knows to investigate rather than silently hanging."""
-        try:
-            self._request(
-                "PUT",
-                f"/v2/experiments/{experiment_id}",
-                json={"status": "active"},
-                headers={"Content-Type": "application/json"},
-            )
-            return
-        except EndeavorError as e:
-            raise EndeavorError(
-                "Could not trigger the experiment run via the API. This is a "
-                "known open question - see endeavor_client.py's module "
-                "docstring. Original error: " + str(e)
-            ) from e
-
-    def get_experiment_status(self, experiment_id: str) -> str:
-        resp = self._request("GET", f"/v2/experiments/{experiment_id}")
-        return resp.json()["status"]
-
-    def wait_for_completion(
-        self, experiment_id: str, poll_seconds: float = 2.0, timeout_seconds: float = 120.0
-    ) -> str:
-        start = time.time()
-        while time.time() - start < timeout_seconds:
-            status = self.get_experiment_status(experiment_id)
-            if status in ("review", "error"):
-                return status
-            time.sleep(poll_seconds)
-        raise EndeavorError(f"Experiment {experiment_id} did not complete within {timeout_seconds}s")
-
-    def get_generations(self, experiment_id: str) -> list[dict[str, Any]]:
-        resp = self._request("GET", "/v2/generations", params={"experiment_id": experiment_id, "limit": 25})
-        return resp.json()["generations"]
-
-    def get_generation(self, generation_id: str) -> dict[str, Any]:
-        resp = self._request("GET", f"/v2/generations/{generation_id}")
-        return resp.json()
-
     def download_media(self, media_id: str, filename: str) -> bytes:
         resp = self._request("GET", f"/v2/media/{media_id}/download/{filename}")
         return resp.content
-
-    def delete_experiment(self, experiment_id: str) -> None:
-        self._request("DELETE", f"/v2/experiments/{experiment_id}")

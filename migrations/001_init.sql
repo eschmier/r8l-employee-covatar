@@ -52,3 +52,13 @@ CREATE TABLE IF NOT EXISTS submissions (
 
 CREATE INDEX IF NOT EXISTS idx_generation_rounds_draft ON generation_rounds(draft_id);
 CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(hr_status);
+
+-- One persistent Endeavor experiment per task (generate/refine/compare/
+-- validate), created once and reused for every call - rather than
+-- spawning a brand-new experiment per employee per round. See the
+-- "One experiment per task, not per run" section of README.md.
+CREATE TABLE IF NOT EXISTS task_experiments (
+    task_key        TEXT PRIMARY KEY,
+    experiment_id   TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
