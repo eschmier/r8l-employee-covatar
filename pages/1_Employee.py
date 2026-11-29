@@ -8,21 +8,27 @@ as my final avatar" step explicitly re-runs Compare -> Refine -> Validate
 using the CURRENT avatar as input, so each call's output attachment/text
 feeds directly into the next call's input - see src/pipeline.py.
 
-Session/cache rule (per the product requirement): everything below is
-keyed off `st.session_state`, scoped to one browser tab/session. The
-"start over with a new headshot clears everything" requirement is
-implemented literally: uploading a new headshot resets every piece of
-state tied to the previous draft (prior rounds, prior prompts, selected
-avatar) rather than layering a new draft alongside the old one. This
-also means the "previous generations" gallery below only covers the
-current session - it is not persisted across browser restarts.
+Session/cache rule for an IN-PROGRESS draft: the active generate/refine
+loop below (prior rounds, prior prompts, the gallery) is still kept only
+in `st.session_state`, scoped to one browser tab/session, and "start over
+with a new headshot" still clears all of it. That's unrelated to - and
+doesn't affect - the STATUS section above it, which is read straight from
+the database every run (see db.get_live_avatar / get_latest_submission),
+so an employee always sees their current live avatar and the status of
+their most recent submission even after closing the tab and coming back,
+or opening the app on a different device.
+
+Employee identity is resolved via a pluggable `EmployeeAuthProvider` (see
+src/auth.py) rather than hardcoded here - today that's a typed, UNVERIFIED
+email (EmailOnlyAuthProvider); see auth.py's QuarterdeckAuthProvider for
+the real-login alternative, not yet enabled.
 """
 from __future__ import annotations
 
 import streamlit as st
 
 from src import db
-from src.auth import is_valid_email
+from src.auth import get_employee_auth_provider
 from src.config import load_settings
 from src.endeavor_client import EndeavorClient, EndeavorError
 from src.pipeline import AvatarPipeline, StepResult
@@ -110,54 +116,116 @@ client = EndeavorClient.from_settings(settings)
 pipeline = AvatarPipeline(client, settings)
 style_book = db.get_style_book(settings.database_url) or FALLBACK_STYLE_BOOK
 
+auth_provider = get_employee_auth_provider(settings)
+
+if "employee_email" not in st.session_state:
+    identity = auth_provider.render()
+    if identity is None:
+        st.stop()
+    st.session_state.employee_email = identity.email
+    st.session_state.employee_display_name = identity.display_name
+    st.rerun()
+
+email = st.session_state.employee_email
+
+id_col, switch_col = st.columns([4, 1])
+with id_col:
+    st.caption(f"Signed in as **{st.session_state.employee_display_name or email}**")
+with switch_col:
+    if st.button("Not you?"):
+        for key in ("employee_email", "employee_display_name"):
+            st.session_state.pop(key, None)
+        reset_draft()
+        st.rerun()
+
 with st.expander("Instructions & restrictions", expanded="draft_id" not in st.session_state):
     st.markdown(INSTRUCTIONS)
 
-email = st.text_input("Your work email", value=st.session_state.get("draft_email", ""))
-
 if "draft_id" not in st.session_state:
+    # ---- status: always visible, read straight from the DB every run, so
+    # it survives closing the tab or switching devices - independent of
+    # the session-only draft/gallery state used while actively editing.
+    live_avatar = db.get_live_avatar(settings.database_url, email)
+    latest_submission = db.get_latest_submission(settings.database_url, email)
+
+    if live_avatar or latest_submission:
+        st.subheader("Your current status")
+
+        if live_avatar:
+            with st.container(border=True):
+                st.image(
+                    db.get_submission_image(settings.database_url, live_avatar["id"]),
+                    width=220,
+                )
+                st.success(
+                    f"✅ Currently live in the corporate directory "
+                    f"(approved {live_avatar['decided_at']:%b %d, %Y})."
+                )
+
+        # Only show the "latest submission" card if it's telling you
+        # something the live-avatar card above doesn't already cover.
+        if latest_submission and (not live_avatar or latest_submission["id"] != live_avatar["id"]):
+            with st.container(border=True):
+                st.image(
+                    db.get_submission_image(settings.database_url, latest_submission["id"]),
+                    width=220,
+                )
+                status = latest_submission["hr_status"]
+                if status == "pending":
+                    st.info(
+                        f"⏳ Pending HR review (submitted "
+                        f"{latest_submission['submitted_at']:%b %d, %Y})."
+                    )
+                elif status == "rejected":
+                    st.error(
+                        f"❌ Rejected by HR ({latest_submission['decided_at']:%b %d, %Y})."
+                    )
+                    if latest_submission.get("hr_notes"):
+                        with st.expander("HR's notes"):
+                            st.text(latest_submission["hr_notes"])
+                    elif latest_submission.get("validate_verdict") == "DO_NOT_PUBLISH":
+                        with st.expander("Automated safety/IP review"):
+                            st.text(latest_submission.get("validate_report_text") or "(none)")
+        st.divider()
+
     st.subheader("1. Upload your headshot")
     headshot_file = st.file_uploader("Headshot (JPG/PNG)", type=["jpg", "jpeg", "png"])
     background_prompt = st.text_area("Describe the custom background you'd like")
 
-    if st.button("Start", type="primary", disabled=not (headshot_file and background_prompt and email)):
-        if not is_valid_email(email):
-            st.error("Please enter a valid work email.")
-        else:
-            result = None
-            error = None
-            try:
-                headshot_bytes = headshot_file.getvalue()
-                headshot_content_type = headshot_file.type or "image/jpeg"
-                with st.spinner("Uploading headshot and generating your first avatar via Endeavor..."):
-                    db.abandon_other_drafts(settings.database_url, email)
-                    # Kept in Endeavor's media library for reference/audit only -
-                    # NOT required for the pipeline call itself, which sends the
-                    # headshot bytes inline.
-                    media_id = client.upload_media(
-                        name=f"headshot-{email}",
-                        content_type=headshot_content_type,
-                        file_bytes=headshot_bytes,
-                    )
-                    draft_id = db.create_draft(settings.database_url, email, media_id)
-                    result = pipeline.generate(
-                        headshot_bytes, headshot_content_type, background_prompt, style_book
-                    )
-            except Exception as e:  # noqa: BLE001 - surfaced to the user below
-                error = e
+    if st.button("Start", type="primary", disabled=not (headshot_file and background_prompt)):
+        result = None
+        error = None
+        try:
+            headshot_bytes = headshot_file.getvalue()
+            headshot_content_type = headshot_file.type or "image/jpeg"
+            with st.spinner("Uploading headshot and generating your first avatar via Endeavor..."):
+                db.abandon_other_drafts(settings.database_url, email)
+                # Kept in Endeavor's media library for reference/audit only -
+                # NOT required for the pipeline call itself, which sends the
+                # headshot bytes inline.
+                media_id = client.upload_media(
+                    name=f"headshot-{email}",
+                    content_type=headshot_content_type,
+                    file_bytes=headshot_bytes,
+                )
+                draft_id = db.create_draft(settings.database_url, email, media_id)
+                result = pipeline.generate(
+                    headshot_bytes, headshot_content_type, background_prompt, style_book
+                )
+        except Exception as e:  # noqa: BLE001 - surfaced to the user below
+            error = e
 
-            if error is not None or not result or not result.succeeded or not result.output_image:
-                st.warning(describe_refine_failure(result, error))
-                st.stop()
+        if error is not None or not result or not result.succeeded or not result.output_image:
+            st.warning(describe_refine_failure(result, error))
+            st.stop()
 
-            st.session_state.draft_id = draft_id
-            st.session_state.draft_email = email
-            st.session_state.draft_background_prompt = background_prompt
-            st.session_state.draft_round_number = 0
-            st.session_state.draft_history = []
-            st.session_state.draft_refine_feedback = None
-            record_round(background_prompt, result)
-            st.rerun()
+        st.session_state.draft_id = draft_id
+        st.session_state.draft_background_prompt = background_prompt
+        st.session_state.draft_round_number = 0
+        st.session_state.draft_history = []
+        st.session_state.draft_refine_feedback = None
+        record_round(background_prompt, result)
+        st.rerun()
 else:
     st.subheader(f"Draft in progress - round {st.session_state.draft_round_number}")
     st.image(st.session_state.draft_current_image, caption="Current avatar", width=350)

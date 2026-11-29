@@ -56,6 +56,49 @@ App flow:
    style book from library" control that runs it on demand and caches
    the result (`style_book_cache` table); T2/T3/T4 all read that cached
    value as part of their input.
+6. An employee's **status is read from the database on every page load**,
+   not from `st.session_state` - so closing the tab, coming back later, or
+   opening the app on a different device still shows their current live
+   (approved) avatar and the status of their most recent submission
+   (pending / approved / rejected, with HR's notes if rejected). Only the
+   *active* generate/refine loop for a draft that hasn't been submitted
+   yet is session-only (see `pages/1_Employee.py`'s module docstring).
+   Resubmitting never silently replaces a live avatar - every new
+   submission goes through HR approval before it can become the live one.
+
+## Employee identity (pluggable - see src/auth.py)
+
+Employees are identified via an `EmployeeAuthProvider` interface, not a
+hardcoded text box, so swapping the auth mechanism later doesn't require
+touching `pages/1_Employee.py`:
+
+- **`EmailOnlyAuthProvider`** (default, `EMPLOYEE_AUTH_MODE=email_only`) -
+  today's behavior: a typed email, **not verified at all**. It's enough to
+  scope drafts/history to "whatever string was typed," but anyone who
+  knows (or guesses) a colleague's email can see and act on their drafts
+  and submission status. Treat this as an internal-tool tradeoff, not a
+  real security boundary.
+- **`QuarterdeckAuthProvider`** (`EMPLOYEE_AUTH_MODE=quarterdeck`) - a real
+  login via Quarterdeck's `POST /v1/login`, built but **not safe to turn
+  on yet**. Before enabling it:
+  1. Point `QUARTERDECK_EMPLOYEE_LOGIN_URL` at a **production** Quarterdeck
+     instance - `auth.qa.guidelight.dev` is QA, and every account on it so
+     far was hand-provisioned via the raw API because the admin UI for
+     creating users is broken. Don't put real employee logins on a QA
+     service.
+  2. Confirm with Rotational that Quarterdeck can actually onboard an
+     arbitrary company's whole employee population - self-service signup,
+     or (better) SSO/OIDC federation to your real IdP - rather than
+     one-by-one admin-provisioned accounts, which is all that's been
+     confirmed to work so far.
+  3. Decide, deliberately, whether it's acceptable for employee identity to
+     live in Rotational's auth system rather than this app's own database.
+
+  This provider only authenticates the *employee* - it's unrelated to and
+  doesn't touch the *service* credential this app already uses to call
+  Endeavor on everyone's behalf (`ENDEAVOR_USER_EMAIL`/`_PASSWORD` etc. in
+  config.py). Those stay as they are no matter which employee-auth mode is
+  active.
 
 ## Request/response shape (confirmed empirically against qa.guidelight.dev)
 

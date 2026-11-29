@@ -64,6 +64,17 @@ class Settings:
     task_refine_slug: str
     task_validate_slug: str
     database_url: str
+    # Which EmployeeAuthProvider (src/auth.py) identifies employees in the
+    # UI. "email_only" (default) is today's behavior - a typed, UNVERIFIED
+    # email, kept only to scope drafts/history to "that person". "quarterdeck"
+    # is a real login (see src/auth.py's QuarterdeckAuthProvider) - do not
+    # enable it against this app's current qa.guidelight.dev instance; it's
+    # a QA environment, not meant for real employee traffic. Only flip this
+    # once there's a production Quarterdeck instance AND you've confirmed
+    # with Rotational that it supports self-service/SSO signup for an
+    # arbitrary employee population, not just admin/service accounts.
+    employee_auth_mode: str
+    quarterdeck_employee_login_url: str | None
 
 
 def load_settings() -> Settings:
@@ -117,4 +128,6 @@ def load_settings() -> Settings:
             "ENDEAVOR_TASK_VALIDATE_SLUG", "validate-avatar-for-safe-and-appropriate-use"
         ),
         database_url=database_url,
+        employee_auth_mode=_get("EMPLOYEE_AUTH_MODE", "email_only"),
+        quarterdeck_employee_login_url=_get("QUARTERDECK_EMPLOYEE_LOGIN_URL"),
     )

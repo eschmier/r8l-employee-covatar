@@ -134,6 +134,48 @@ def list_pending_submissions(database_url: str) -> list[dict[str, Any]]:
         return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
+def get_live_avatar(database_url: str, employee_email: str) -> dict[str, Any] | None:
+    """The most recently APPROVED submission for this email, across all of
+    their drafts - i.e. whatever avatar is currently live in the corporate
+    directory. An old approved avatar stays "live" (this keeps returning
+    it) even while a newer submission from the same person is pending or
+    gets rejected - new avatars always need HR approval before they
+    replace anything."""
+    with get_conn(database_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT s.id, s.validate_verdict, s.hr_notes, s.decided_at, s.submitted_at
+               FROM submissions s JOIN drafts d ON d.id = s.draft_id
+               WHERE d.employee_email = %s AND s.hr_status = 'approved'
+               ORDER BY s.decided_at DESC LIMIT 1""",
+            (employee_email,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        cols = [c.name for c in cur.description]
+        return dict(zip(cols, row))
+
+
+def get_latest_submission(database_url: str, employee_email: str) -> dict[str, Any] | None:
+    """The most recent submission overall for this email (any status) -
+    "what's the state of the thing I last sent to HR", independent of
+    whether it happens to also be the live approved avatar."""
+    with get_conn(database_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT s.id, s.hr_status, s.validate_verdict, s.compare_report_text,
+                      s.validate_report_text, s.hr_notes, s.submitted_at, s.decided_at
+               FROM submissions s JOIN drafts d ON d.id = s.draft_id
+               WHERE d.employee_email = %s
+               ORDER BY s.submitted_at DESC LIMIT 1""",
+            (employee_email,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        cols = [c.name for c in cur.description]
+        return dict(zip(cols, row))
+
+
 def get_submission_image(database_url: str, submission_id: int) -> bytes:
     with get_conn(database_url) as conn, conn.cursor() as cur:
         cur.execute("SELECT image_bytes FROM submissions WHERE id = %s", (submission_id,))
