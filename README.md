@@ -38,25 +38,32 @@ App flow:
 2. Employee can **refine** any number of times (**T4 Refine**), always
    against the same headshot. Uploading a *new* headshot clears the
    entire draft and starts over - enforced in the UI.
-3. When happy, the employee clicks **"Use this as my final avatar"**,
-   which chains three more calls automatically, each one's output feeding
-   the next: **T3 Compare** (style-compliance notes) -> **T4 Refine**
-   (one more pass addressing those notes) -> **T5 Validate** (a hard
-   safety/IP gate: workplace-appropriate, no identity distortion/
-   artifacts, no copyrighted IP). If Validate fails, the submission is
-   blocked in the UI and the employee must refine or restart - it never
-   reaches HR.
-4. A passing avatar is stored as a **submission** and shows up in the
+3. When happy, the employee clicks **"Check compliance"** - separate from
+   submitting, so they can see exactly why something would or wouldn't
+   pass before it goes anywhere near HR. This chains three more calls,
+   each one's output feeding the next: **T3 Compare** (style-compliance
+   notes) -> **T4 Refine** (one more pass addressing those notes) ->
+   **T5 Validate** (a hard safety/IP gate: workplace-appropriate, no
+   identity distortion/artifacts, no copyrighted IP). Both reports are
+   shown either way, pass or fail.
+4. **"Submit to HR"** is a distinct button, only enabled once a compliance
+   check on file matches the avatar currently shown AND passed. A check
+   is tied to the exact round it ran against (`draft_compliance.round_id`
+   in `pages/1_Employee.py`) - any further refinement invalidates it and
+   Submit disables again until it's re-checked. This makes staleness
+   structurally impossible rather than something re-verified at submit
+   time (no second, redundant Validate call).
+5. A passing, submitted avatar is stored as a **submission** and shows up in the
    **HR Admin** queue, where a small fixed team of HR reviewers (username
    + password) approves or rejects it, with full visibility into both
    the compare and validate reports.
-5. **T1 Extract style** is *not* run per employee request - it processes
+6. **T1 Extract style** is *not* run per employee request - it processes
    the whole photo library in one call, so it's expensive/slow and only
    needs re-running when the library changes. HR Admin has a "Refresh
    style book from library" control that runs it on demand and caches
    the result (`style_book_cache` table); T2/T3/T4 all read that cached
    value as part of their input.
-6. An employee's **status is read from the database on every page load**,
+7. An employee's **status is read from the database on every page load**,
    not from `st.session_state` - so closing the tab, coming back later, or
    opening the app on a different device still shows their current live
    (approved) avatar and the status of their most recent submission
