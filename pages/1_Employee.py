@@ -43,7 +43,9 @@ FALLBACK_STYLE_BOOK = """1. Artistic Style: Painterly digital illustration, soft
 5. Quality Benchmarks: Sharp facial detail, no artifacts, no warped features, consistent resolution."""
 
 INSTRUCTIONS = """**Instructions**
-- Upload a clear, recent headshot of yourself.
+- If you already have an approved avatar, you can refine it directly with a
+  new prompt instead of starting over.
+- Otherwise, upload a clear, recent headshot of yourself.
 - Describe the custom background you'd like (e.g. "a cozy library with warm lighting").
 - You can refine the result with follow-up prompts as many times as you like, and look back at any earlier version below the current one.
 - **Restrictions:** no copyrighted characters, logos, mascots, or trademarked locations (e.g. no Disney characters or theme park landmarks) in the background, and nothing unsafe or inappropriate for a professional workplace photo. Every submission is automatically screened for this before it reaches HR.
@@ -63,6 +65,49 @@ def reset_draft():
     for key in list(st.session_state.keys()):
         if key.startswith("draft_"):
             del st.session_state[key]
+
+
+def start_draft_from_live_avatar(live_avatar: dict) -> None:
+    """Seeds a brand-new draft straight from the employee's current
+    approved avatar - the "Refine my current avatar" path - instead of a
+    fresh headshot upload. Records a round 0 (the starting point, not a
+    new generation) so the rest of the draft flow - gallery, compliance
+    staleness tracking, submit - treats it exactly like any other round."""
+    image_bytes = db.get_submission_image(settings.database_url, live_avatar["id"])
+    if not image_bytes:
+        st.error(
+            "The image for your current approved avatar isn't available anymore - "
+            "please start fresh with a new headshot instead."
+        )
+        return
+
+    db.abandon_other_drafts(settings.database_url, email)
+    background_prompt = live_avatar.get("background_prompt") or ""
+    image_ct = live_avatar.get("image_content_type") or "image/png"
+    draft_id = db.create_draft(
+        settings.database_url, email, live_avatar["headshot_media_id"], background_prompt=background_prompt
+    )
+    round_id = db.add_generation_round(
+        settings.database_url, draft_id, 0, "(resumed from your previously approved avatar)", None,
+    )
+
+    st.session_state.draft_id = draft_id
+    st.session_state.draft_background_prompt = background_prompt
+    st.session_state.draft_round_number = 0
+    st.session_state.draft_current_round_id = round_id
+    st.session_state.draft_current_image = image_bytes
+    st.session_state.draft_current_image_ct = image_ct
+    st.session_state.draft_history = [
+        {
+            "round": 0,
+            "round_id": round_id,
+            "prompt": "(your previously approved avatar)",
+            "image": image_bytes,
+            "ct": image_ct,
+        }
+    ]
+    st.session_state.draft_refine_feedback = None
+    st.rerun()
 
 
 def record_round(prompt_text: str, result: StepResult) -> None:
@@ -202,52 +247,75 @@ if "draft_id" not in st.session_state:
                             st.text(latest_submission.get("validate_report_text") or "(none)")
         st.divider()
 
-    st.subheader("1. Upload your headshot")
-    st.caption(
-        "Note: while you're drafting, every round you generate stays only in "
-        "this browser session - none of them are saved. Once you submit a "
-        "version and HR approves it, that one becomes your persisted avatar; "
-        "every other round from this draft is discarded for good, whether or "
-        "not you submit. If you want to keep a round you don't end up "
-        "submitting, use its Download button to save it to your computer."
-    )
-    headshot_file = st.file_uploader("Headshot (JPG/PNG)", type=["jpg", "jpeg", "png"])
-    background_prompt = st.text_area("Describe the custom background you'd like")
+    show_new_headshot_form = st.session_state.get("draft_show_new_headshot_form", False)
 
-    if st.button("Start", type="primary", disabled=not (headshot_file and background_prompt)):
-        result = None
-        error = None
-        try:
-            headshot_bytes = headshot_file.getvalue()
-            headshot_content_type = headshot_file.type or "image/jpeg"
-            with st.spinner("Uploading headshot and generating your first avatar via Endeavor..."):
-                db.abandon_other_drafts(settings.database_url, email)
-                # Kept in Endeavor's media library for reference/audit only -
-                # NOT required for the pipeline call itself, which sends the
-                # headshot bytes inline.
-                media_id = client.upload_media(
-                    name=f"headshot-{email}",
-                    content_type=headshot_content_type,
-                    file_bytes=headshot_bytes,
-                )
-                draft_id = db.create_draft(settings.database_url, email, media_id)
-                result = pipeline.generate(
-                    headshot_bytes, headshot_content_type, background_prompt, style_book
-                )
-        except Exception as e:  # noqa: BLE001 - surfaced to the user below
-            error = e
+    if live_avatar and not show_new_headshot_form:
+        st.subheader("Change your avatar")
+        st.caption(
+            "Refine your current approved avatar with a new prompt, or start "
+            "over completely with a different headshot."
+        )
+        choice_cols = st.columns(2)
+        with choice_cols[0]:
+            if st.button("Refine my current avatar", type="primary"):
+                start_draft_from_live_avatar(live_avatar)
+        with choice_cols[1]:
+            if st.button("Start fresh with a new headshot"):
+                st.session_state.draft_show_new_headshot_form = True
+                st.rerun()
+    else:
+        if live_avatar and st.button("← Back"):
+            st.session_state.draft_show_new_headshot_form = False
+            st.rerun()
 
-        if error is not None or not result or not result.succeeded or not result.output_image:
-            st.warning(describe_refine_failure(result, error))
-            st.stop()
+        st.subheader("1. Upload your headshot")
+        st.caption(
+            "Note: while you're drafting, every round you generate stays only in "
+            "this browser session - none of them are saved. Once you submit a "
+            "version and HR approves it, that one becomes your persisted avatar; "
+            "every other round from this draft is discarded for good, whether or "
+            "not you submit. If you want to keep a round you don't end up "
+            "submitting, use its Download button to save it to your computer."
+        )
+        headshot_file = st.file_uploader("Headshot (JPG/PNG)", type=["jpg", "jpeg", "png"])
+        background_prompt = st.text_area("Describe the custom background you'd like")
 
-        st.session_state.draft_id = draft_id
-        st.session_state.draft_background_prompt = background_prompt
-        st.session_state.draft_round_number = 0
-        st.session_state.draft_history = []
-        st.session_state.draft_refine_feedback = None
-        record_round(background_prompt, result)
-        st.rerun()
+        if st.button("Start", type="primary", disabled=not (headshot_file and background_prompt)):
+            result = None
+            error = None
+            try:
+                headshot_bytes = headshot_file.getvalue()
+                headshot_content_type = headshot_file.type or "image/jpeg"
+                with st.spinner("Uploading headshot and generating your first avatar via Endeavor..."):
+                    db.abandon_other_drafts(settings.database_url, email)
+                    # Kept in Endeavor's media library for reference/audit only -
+                    # NOT required for the pipeline call itself, which sends the
+                    # headshot bytes inline.
+                    media_id = client.upload_media(
+                        name=f"headshot-{email}",
+                        content_type=headshot_content_type,
+                        file_bytes=headshot_bytes,
+                    )
+                    draft_id = db.create_draft(
+                        settings.database_url, email, media_id, background_prompt=background_prompt
+                    )
+                    result = pipeline.generate(
+                        headshot_bytes, headshot_content_type, background_prompt, style_book
+                    )
+            except Exception as e:  # noqa: BLE001 - surfaced to the user below
+                error = e
+
+            if error is not None or not result or not result.succeeded or not result.output_image:
+                st.warning(describe_refine_failure(result, error))
+                st.stop()
+
+            st.session_state.draft_id = draft_id
+            st.session_state.draft_background_prompt = background_prompt
+            st.session_state.draft_round_number = 0
+            st.session_state.draft_history = []
+            st.session_state.draft_refine_feedback = None
+            record_round(background_prompt, result)
+            st.rerun()
 else:
     st.subheader(f"Draft in progress - round {st.session_state.draft_round_number}")
     st.image(st.session_state.draft_current_image, caption="Current avatar", width=350)
@@ -374,6 +442,7 @@ else:
                     settings.database_url, st.session_state.draft_id,
                     st.session_state.draft_current_round_id,
                     st.session_state.draft_current_image,
+                    st.session_state.draft_current_image_ct,
                     compliance["compare_text"],
                     compliance["validate_text"],
                     compliance["verdict"],

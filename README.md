@@ -33,10 +33,16 @@ input:
 
 App flow:
 
-1. **Employee** uploads a headshot + a background prompt -> **T2 Generate**
-   produces the first avatar.
+1. An employee with no current approved avatar goes straight to uploading a
+   headshot + a background prompt -> **T2 Generate** produces the first
+   avatar. An employee who already has a live, approved avatar instead
+   sees a choice: **"Refine my current avatar"** (seeds a new draft
+   directly from that avatar and its original background prompt, no
+   re-upload needed - `db.get_live_avatar` / `start_draft_from_live_avatar`
+   in `pages/1_Employee.py`) or **"Start fresh with a new headshot"** (the
+   upload flow above).
 2. Employee can **refine** any number of times (**T4 Refine**), always
-   against the same headshot. Uploading a *new* headshot clears the
+   against the same headshot/avatar. Uploading a *new* headshot clears the
    entire draft and starts over - enforced in the UI.
 3. When happy, the employee clicks **"Check compliance"** - separate from
    submitting, so they can see exactly why something would or wouldn't
@@ -198,6 +204,7 @@ Two things to know about creating that account:
    psql "$DATABASE_URL" -f migrations/001_init.sql
    psql "$DATABASE_URL" -f migrations/002_deployed_task_pipeline.sql
    psql "$DATABASE_URL" -f migrations/003_prune_decided_images.sql
+   psql "$DATABASE_URL" -f migrations/004_resume_from_approved_avatar.sql
    ```
 3. **Secrets**: copy `.streamlit/secrets.toml.example` to
    `.streamlit/secrets.toml` and fill in:
@@ -247,4 +254,5 @@ src/auth.py                              employee email validation + HR bcrypt a
 migrations/001_init.sql                  Postgres schema
 migrations/002_deployed_task_pipeline.sql  schema changes for the deployed-task architecture
 migrations/003_prune_decided_images.sql  lets image_bytes be NULL (only the live approved avatar's photo is kept)
+migrations/004_resume_from_approved_avatar.sql  persists background_prompt + image_content_type, for resuming from a live avatar
 ```

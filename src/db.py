@@ -47,11 +47,21 @@ def set_style_book(database_url: str, style_book_text: str) -> None:
 
 # ---- drafts -----------------------------------------------------------
 
-def create_draft(database_url: str, employee_email: str, headshot_media_id: str) -> int:
+def create_draft(
+    database_url: str,
+    employee_email: str,
+    headshot_media_id: str,
+    background_prompt: str | None = None,
+) -> int:
+    """`background_prompt` is persisted (unlike everything else about an
+    in-progress draft) specifically so a later "refine my current avatar"
+    can re-run Compare/Validate against the same background theme without
+    the employee having to retype it - see get_live_avatar."""
     with get_conn(database_url) as conn, conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO drafts (employee_email, headshot_media_id) VALUES (%s, %s) RETURNING id",
-            (employee_email, headshot_media_id),
+            """INSERT INTO drafts (employee_email, headshot_media_id, background_prompt)
+               VALUES (%s, %s, %s) RETURNING id""",
+            (employee_email, headshot_media_id, background_prompt),
         )
         return cur.fetchone()[0]
 
@@ -94,6 +104,7 @@ def create_submission(
     draft_id: int,
     selected_round_id: int,
     image_bytes: bytes,
+    image_content_type: str,
     compare_report_text: str,
     validate_report_text: str,
     validate_verdict: str,
@@ -102,13 +113,14 @@ def create_submission(
     with get_conn(database_url) as conn, conn.cursor() as cur:
         cur.execute(
             """INSERT INTO submissions
-               (draft_id, selected_round_id, image_bytes, compare_report_text,
-                validate_report_text, validate_verdict, validate_checks)
-               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+               (draft_id, selected_round_id, image_bytes, image_content_type,
+                compare_report_text, validate_report_text, validate_verdict, validate_checks)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (
                 draft_id,
                 selected_round_id,
                 image_bytes,
+                image_content_type,
                 compare_report_text,
                 validate_report_text,
                 validate_verdict,
@@ -140,10 +152,16 @@ def get_live_avatar(database_url: str, employee_email: str) -> dict[str, Any] | 
     directory. An old approved avatar stays "live" (this keeps returning
     it) even while a newer submission from the same person is pending or
     gets rejected - new avatars always need HR approval before they
-    replace anything."""
+    replace anything.
+
+    Also returns headshot_media_id, background_prompt and
+    image_content_type from the originating draft/submission - everything
+    pages/1_Employee.py needs to let the employee resume refining this
+    exact avatar ("Refine my current avatar") without a fresh upload."""
     with get_conn(database_url) as conn, conn.cursor() as cur:
         cur.execute(
-            """SELECT s.id, s.validate_verdict, s.hr_notes, s.decided_at, s.submitted_at
+            """SELECT s.id, s.validate_verdict, s.hr_notes, s.decided_at, s.submitted_at,
+                      s.image_content_type, d.headshot_media_id, d.background_prompt
                FROM submissions s JOIN drafts d ON d.id = s.draft_id
                WHERE d.employee_email = %s AND s.hr_status = 'approved'
                ORDER BY s.decided_at DESC LIMIT 1""",
