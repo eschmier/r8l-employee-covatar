@@ -233,39 +233,55 @@ else:
     if st.session_state.get("draft_refine_feedback"):
         st.warning(st.session_state.draft_refine_feedback)
 
-    refine_col, select_col = st.columns(2)
-    with refine_col:
-        refinement_note = st.text_input("Refine with another prompt")
-        if st.button("Refine", disabled=not refinement_note):
-            result = None
-            error = None
-            try:
-                with st.spinner("Refining via Endeavor..."):
-                    result = pipeline.refine(
-                        st.session_state.draft_current_image,
-                        st.session_state.draft_current_image_ct,
-                        style_book,
-                        refinement_note,
-                    )
-            except Exception as e:  # noqa: BLE001
-                error = e
+    refinement_note = st.text_input("Refine with another prompt")
+    if st.button("Refine", disabled=not refinement_note):
+        result = None
+        error = None
+        try:
+            with st.spinner("Refining via Endeavor..."):
+                result = pipeline.refine(
+                    st.session_state.draft_current_image,
+                    st.session_state.draft_current_image_ct,
+                    style_book,
+                    refinement_note,
+                )
+        except Exception as e:  # noqa: BLE001
+            error = e
 
-            if error is not None or not result or not result.succeeded or not result.output_image:
-                # Feedback that survives the rerun, so it's still visible
-                # after the page refreshes - mirrors the blocked-submission
-                # pattern below.
-                st.session_state.draft_refine_feedback = describe_refine_failure(result, error)
-                st.rerun()
-
-            record_round(refinement_note, result)
+        if error is not None or not result or not result.succeeded or not result.output_image:
+            # Feedback that survives the rerun, so it's still visible
+            # after the page refreshes - mirrors the failed-check pattern
+            # below.
+            st.session_state.draft_refine_feedback = describe_refine_failure(result, error)
             st.rerun()
 
-    with select_col:
-        if st.button("Use this as my final avatar", type="primary"):
+        record_round(refinement_note, result)
+        st.rerun()
+
+    st.divider()
+    st.subheader("2. Check compliance, then submit")
+    st.caption(
+        "Checking is separate from submitting, so you can see exactly why "
+        "something would or wouldn't pass before it goes anywhere near HR."
+    )
+
+    # A compliance check is tied to the exact round it was run against
+    # (`round_id`) - any further refinement (or picking a different round
+    # from the gallery below) moves draft_current_round_id away from that
+    # id, which is what "is_stale" below detects. There's deliberately no
+    # separate re-validate-at-submit-time step: submission is only ever
+    # enabled when the check on file matches the avatar currently shown,
+    # so staleness is structurally impossible rather than re-checked for.
+    compliance = st.session_state.get("draft_compliance")
+    is_current = bool(compliance) and compliance["round_id"] == st.session_state.draft_current_round_id
+
+    check_col, submit_col = st.columns(2)
+    with check_col:
+        if st.button("Check compliance"):
             try:
                 with st.spinner(
-                    "Running style compliance check, auto-refinement, and safety/IP "
-                    "review via Endeavor..."
+                    "Running style compliance check, one auto-refinement pass "
+                    "addressing it, and a safety/IP review via Endeavor..."
                 ):
                     # Chain: Compare -> Refine (addressing the comparison notes) ->
                     # Validate. Each step's output feeds the next one's input.
@@ -282,16 +298,15 @@ else:
                         compare.output_text or "(no comparison notes produced)",
                     )
                     auto_refine_failed = not (refine.succeeded and refine.output_image)
-                    final_image = (
-                        refine.output_image if not auto_refine_failed
-                        else st.session_state.draft_current_image
-                    )
                     final_image_ct = (
                         refine.output_image_content_type if not auto_refine_failed
                         else st.session_state.draft_current_image_ct
                     )
                     validate = pipeline.validate(
-                        final_image, final_image_ct, st.session_state.draft_background_prompt,
+                        refine.output_image if not auto_refine_failed
+                        else st.session_state.draft_current_image,
+                        final_image_ct,
+                        st.session_state.draft_background_prompt,
                     )
                     verdict_text = (validate.output_text or "").upper()
                     verdict = (
@@ -299,27 +314,20 @@ else:
                         if "PUBLISH" in verdict_text and "DO NOT PUBLISH" not in verdict_text
                         else "DO_NOT_PUBLISH"
                     )
-                    checks = {"raw_report": validate.output_text}
-
                     # Make sure whatever's displayed/recorded matches exactly
                     # what was actually validated - whether or not the
-                    # auto-refine pass produced a new image.
+                    # auto-refine pass produced a new image. This also
+                    # advances draft_current_round_id to this round, which
+                    # is what ties the check below to "the avatar currently
+                    # shown" rather than to whatever was current before.
                     if not auto_refine_failed:
-                        record_round("(automatic refinement pass before submission)", refine)
-
-                    if verdict == "DO_NOT_PUBLISH":
-                        st.session_state.draft_blocked_report = validate.output_text
-                    else:
-                        st.session_state.draft_blocked_report = None
-                        db.create_submission(
-                            settings.database_url, st.session_state.draft_id,
-                            st.session_state.draft_current_round_id,
-                            final_image,
-                            compare.output_text or "",
-                            validate.output_text or "",
-                            verdict, checks,
-                        )
-                        st.session_state.draft_submitted = True
+                        record_round("(automatic refinement pass for compliance check)", refine)
+                    st.session_state.draft_compliance = {
+                        "round_id": st.session_state.draft_current_round_id,
+                        "compare_text": compare.output_text or "",
+                        "validate_text": validate.output_text or "",
+                        "verdict": verdict,
+                    }
             except EndeavorError as e:
                 st.error(f"Endeavor error: {e}")
                 st.stop()
@@ -328,14 +336,43 @@ else:
                 st.stop()
             st.rerun()
 
-    if st.session_state.get("draft_blocked_report"):
-        st.error(
-            "This avatar did not pass the automated safety/IP review and "
-            "cannot be submitted. Try refining it, or start over with a "
-            "different background idea."
+    with submit_col:
+        can_submit = is_current and compliance["verdict"] == "PUBLISH"
+        if st.button("Submit to HR", type="primary", disabled=not can_submit):
+            try:
+                db.create_submission(
+                    settings.database_url, st.session_state.draft_id,
+                    st.session_state.draft_current_round_id,
+                    st.session_state.draft_current_image,
+                    compliance["compare_text"],
+                    compliance["validate_text"],
+                    compliance["verdict"],
+                    {"raw_report": compliance["validate_text"]},
+                )
+                st.session_state.draft_submitted = True
+            except Exception as e:
+                st.error(f"Unexpected error: {e}")
+                st.stop()
+            st.rerun()
+
+    if compliance and is_current:
+        if compliance["verdict"] == "PUBLISH":
+            st.success("✅ Compliance check passed - ready to submit.")
+        else:
+            st.error(
+                "❌ This avatar did not pass the automated safety/IP review and "
+                "cannot be submitted. Refine it and check again, or start over "
+                "with a different background idea."
+            )
+        with st.expander("Style compliance report"):
+            st.text(compliance["compare_text"] or "(none)")
+        with st.expander("Safety / IP review report"):
+            st.text(compliance["validate_text"] or "(none)")
+    elif compliance and not is_current:
+        st.info(
+            "You've changed the avatar since the last compliance check - run "
+            "it again before submitting."
         )
-        with st.expander("Review details"):
-            st.text(st.session_state.draft_blocked_report)
 
     if st.session_state.get("draft_submitted"):
         st.success("Submitted to HR for approval. You'll be notified once it's reviewed.")
@@ -359,7 +396,6 @@ else:
                         st.session_state.draft_current_image = entry["image"]
                         st.session_state.draft_current_image_ct = entry["ct"]
                         st.session_state.draft_current_round_id = entry["round_id"]
-                        st.session_state.draft_blocked_report = None
                         st.session_state.draft_submitted = False
                         st.session_state.draft_refine_feedback = None
                         st.rerun()
