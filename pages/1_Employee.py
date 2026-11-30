@@ -50,6 +50,15 @@ INSTRUCTIONS = """**Instructions**
 - If you want to use a different headshot, you must start over - this clears your current draft entirely."""
 
 
+def _image_extension(content_type: str) -> str:
+    """Best-effort file extension for a download filename, derived from the
+    image's content type rather than assumed - Endeavor's tasks can return
+    png or jpeg depending on the model."""
+    return {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp"}.get(
+        content_type, "png"
+    )
+
+
 def reset_draft():
     for key in list(st.session_state.keys()):
         if key.startswith("draft_"):
@@ -189,6 +198,14 @@ if "draft_id" not in st.session_state:
         st.divider()
 
     st.subheader("1. Upload your headshot")
+    st.caption(
+        "Note: while you're drafting, every round you generate stays only in "
+        "this browser session - none of them are saved. Once you submit a "
+        "version and HR approves it, that one becomes your persisted avatar; "
+        "every other round from this draft is discarded for good, whether or "
+        "not you submit. If you want to keep a round you don't end up "
+        "submitting, use its Download button to save it to your computer."
+    )
     headshot_file = st.file_uploader("Headshot (JPG/PNG)", type=["jpg", "jpeg", "png"])
     background_prompt = st.text_area("Describe the custom background you'd like")
 
@@ -229,6 +246,14 @@ if "draft_id" not in st.session_state:
 else:
     st.subheader(f"Draft in progress - round {st.session_state.draft_round_number}")
     st.image(st.session_state.draft_current_image, caption="Current avatar", width=350)
+    st.download_button(
+        "Download this version",
+        data=st.session_state.draft_current_image,
+        file_name=f"avatar-round-{st.session_state.draft_round_number}."
+        f"{_image_extension(st.session_state.draft_current_image_ct)}",
+        mime=st.session_state.draft_current_image_ct,
+        key=f"download_current_{st.session_state.draft_current_round_id}",
+    )
 
     if st.session_state.get("draft_refine_feedback"):
         st.warning(st.session_state.draft_refine_feedback)
@@ -378,13 +403,25 @@ else:
         st.success("Submitted to HR for approval. You'll be notified once it's reviewed.")
 
     # ---- previous generations gallery ---------------------------------
+    # Filter by round_id, NOT by list position (history[:-1]) - "current"
+    # can be an EARLIER round than the last one appended (whenever a round
+    # is picked from this very gallery), so the most-recently-appended
+    # entry is not reliably "the one already shown above" and must not be
+    # excluded by assuming so.
     history = st.session_state.get("draft_history", [])
-    if len(history) > 1:
+    other_entries = [e for e in history if e["round_id"] != st.session_state.draft_current_round_id]
+    if other_entries:
         st.divider()
         st.subheader("Previous generations")
-        st.caption("Look back at earlier versions from this session and pick one to continue from.")
+        st.caption(
+            "Look back at earlier versions from this session and pick one to "
+            "continue from, or download any of them to keep. These only "
+            "exist in this browser session - closing the tab, refreshing "
+            "after a long idle, or an app restart will lose anything you "
+            "don't download or get approved."
+        )
         # Most recent first, excluding the current one (already shown above).
-        for entry in reversed(history[:-1]):
+        for entry in reversed(other_entries):
             with st.container(border=True):
                 cols = st.columns([1, 2])
                 with cols[0]:
@@ -392,13 +429,23 @@ else:
                 with cols[1]:
                     st.caption(f"Round {entry['round']}")
                     st.write(entry["prompt"])
-                    if st.button("Use this version as current", key=f"select_round_{entry['round']}"):
-                        st.session_state.draft_current_image = entry["image"]
-                        st.session_state.draft_current_image_ct = entry["ct"]
-                        st.session_state.draft_current_round_id = entry["round_id"]
-                        st.session_state.draft_submitted = False
-                        st.session_state.draft_refine_feedback = None
-                        st.rerun()
+                    button_cols = st.columns(2)
+                    with button_cols[0]:
+                        if st.button("Use this version as current", key=f"select_round_{entry['round']}"):
+                            st.session_state.draft_current_image = entry["image"]
+                            st.session_state.draft_current_image_ct = entry["ct"]
+                            st.session_state.draft_current_round_id = entry["round_id"]
+                            st.session_state.draft_submitted = False
+                            st.session_state.draft_refine_feedback = None
+                            st.rerun()
+                    with button_cols[1]:
+                        st.download_button(
+                            "Download",
+                            data=entry["image"],
+                            file_name=f"avatar-round-{entry['round']}.{_image_extension(entry['ct'])}",
+                            mime=entry["ct"],
+                            key=f"download_round_{entry['round_id']}",
+                        )
 
     st.divider()
     if st.button("Start over with a new headshot"):
