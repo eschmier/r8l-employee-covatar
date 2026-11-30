@@ -56,7 +56,14 @@ App flow:
 5. A passing, submitted avatar is stored as a **submission** and shows up in the
    **HR Admin** queue, where a small fixed team of HR reviewers (username
    + password) approves or rejects it, with full visibility into both
-   the compare and validate reports.
+   the compare and validate reports. Every decision is kept permanently
+   in a **Decision history** section below the queue (status, reviewer,
+   notes, timestamps) - but the photo itself is only ever kept for
+   whichever submission is the employee's current live, approved avatar:
+   approving one clears the image off every other submission from that
+   employee, and rejecting one clears its own image immediately. The
+   history entry still shows up either way, just without a photo once
+   it's been pruned.
 6. **T1 Extract style** is *not* run per employee request - it processes
    the whole photo library in one call, so it's expensive/slow and only
    needs re-running when the library changes. HR Admin has a "Refresh
@@ -185,11 +192,12 @@ Two things to know about creating that account:
 ## Setup
 
 1. **Python deps**: `pip install -r requirements.txt`
-2. **Database**: create a Neon Postgres database, then run both
+2. **Database**: create a Neon Postgres database, then run all three
    migrations in order:
    ```
    psql "$DATABASE_URL" -f migrations/001_init.sql
    psql "$DATABASE_URL" -f migrations/002_deployed_task_pipeline.sql
+   psql "$DATABASE_URL" -f migrations/003_prune_decided_images.sql
    ```
 3. **Secrets**: copy `.streamlit/secrets.toml.example` to
    `.streamlit/secrets.toml` and fill in:
@@ -238,4 +246,5 @@ src/db.py                                Neon/Postgres access
 src/auth.py                              employee email validation + HR bcrypt auth
 migrations/001_init.sql                  Postgres schema
 migrations/002_deployed_task_pipeline.sql  schema changes for the deployed-task architecture
+migrations/003_prune_decided_images.sql  lets image_bytes be NULL (only the live approved avatar's photo is kept)
 ```

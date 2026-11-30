@@ -175,10 +175,15 @@ if "draft_id" not in st.session_state:
         # something the live-avatar card above doesn't already cover.
         if latest_submission and (not live_avatar or latest_submission["id"] != live_avatar["id"]):
             with st.container(border=True):
-                st.image(
-                    db.get_submission_image(settings.database_url, latest_submission["id"]),
-                    width=220,
+                # A rejected submission's photo is cleared as soon as it's
+                # decided (see decide_submission) - only the current
+                # approved avatar's image is ever kept, so this one may
+                # have no image left to show.
+                submission_image = db.get_submission_image(
+                    settings.database_url, latest_submission["id"]
                 )
+                if submission_image:
+                    st.image(submission_image, width=220)
                 status = latest_submission["hr_status"]
                 if status == "pending":
                     st.info(

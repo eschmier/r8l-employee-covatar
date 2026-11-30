@@ -183,6 +183,17 @@ def get_submission_image(database_url: str, submission_id: int) -> bytes:
 
 
 def decide_submission(database_url: str, submission_id: int, reviewer: str, approve: bool, notes: str) -> None:
+    """Records the decision permanently (status/reviewer/notes/timestamp
+    never get pruned - that's HR's lasting record), but only ever keeps
+    image bytes around for the one submission that is the employee's
+    CURRENT approved avatar:
+    - Rejected: this submission's own image is cleared immediately: a
+      rejected photo isn't needed for anything going forward.
+    - Approved: this submission's image is kept, but every OTHER
+      submission by the same employee (an old approved avatar this one
+      just superseded, or any rejected one that still had bytes) has
+      its image cleared, so at most one photo per employee is ever
+      stored at a time."""
     new_status = "approved" if approve else "rejected"
     with get_conn(database_url) as conn, conn.cursor() as cur:
         cur.execute(
@@ -196,6 +207,41 @@ def decide_submission(database_url: str, submission_id: int, reviewer: str, appr
         cur.execute(
             "UPDATE drafts SET status = %s, updated_at = now() WHERE id = %s", (new_status, draft_id)
         )
+        if approve:
+            cur.execute(
+                """UPDATE submissions AS s
+                   SET image_bytes = NULL
+                   FROM drafts AS d
+                   WHERE s.draft_id = d.id
+                     AND s.id != %s
+                     AND s.image_bytes IS NOT NULL
+                     AND d.employee_email = (SELECT employee_email FROM drafts WHERE id = %s)""",
+                (submission_id, draft_id),
+            )
+        else:
+            cur.execute(
+                "UPDATE submissions SET image_bytes = NULL WHERE id = %s", (submission_id,)
+            )
+
+
+def list_decided_submissions(database_url: str, limit: int = 50) -> list[dict[str, Any]]:
+    """HR's permanent decision history: every approved/rejected submission,
+    most recent decision first. Always available regardless of whether the
+    image itself was pruned (see decide_submission) - callers should check
+    has_image before trying to render one."""
+    with get_conn(database_url) as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT s.id, s.draft_id, d.employee_email, s.hr_status, s.hr_reviewer,
+                      s.hr_notes, s.validate_verdict, s.submitted_at, s.decided_at,
+                      (s.image_bytes IS NOT NULL) AS has_image
+               FROM submissions s JOIN drafts d ON d.id = s.draft_id
+               WHERE s.hr_status IN ('approved', 'rejected')
+               ORDER BY s.decided_at DESC
+               LIMIT %s""",
+            (limit,),
+        )
+        cols = [c.name for c in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
 # ---- hr admins ------------------------------------------------------------

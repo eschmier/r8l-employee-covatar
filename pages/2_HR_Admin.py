@@ -155,3 +155,39 @@ for sub in pending:
             if st.button("Reject", key=f"reject_{sub['id']}"):
                 db.decide_submission(settings.database_url, sub["id"], st.session_state.hr_user, False, notes)
                 st.rerun()
+
+st.divider()
+
+# A permanent record of every decision ever made - status, reviewer, notes
+# and timestamps are kept forever. The photo itself is only ever kept for
+# whichever submission is the employee's current approved avatar (see
+# decide_submission's pruning); a decided entry with no image left just
+# shows the report instead, so this stays a complete history even though
+# it isn't a complete photo archive.
+st.subheader("Decision history")
+decided = db.list_decided_submissions(settings.database_url)
+if not decided:
+    st.caption("No decisions recorded yet.")
+for sub in decided:
+    with st.container(border=True):
+        header_cols = st.columns([3, 1])
+        with header_cols[0]:
+            st.write(f"**{sub['employee_email']}**  -  submission #{sub['id']}")
+        with header_cols[1]:
+            if sub["hr_status"] == "approved":
+                st.success("Approved")
+            else:
+                st.error("Rejected")
+        st.caption(
+            f"Submitted {sub['submitted_at']:%b %d, %Y} - "
+            f"decided {sub['decided_at']:%b %d, %Y} by {sub['hr_reviewer'] or '(unknown)'}"
+        )
+        if sub["has_image"]:
+            st.image(db.get_submission_image(settings.database_url, sub["id"]), width=200)
+        else:
+            st.caption(
+                "(photo no longer stored - this wasn't kept because it's "
+                "not the employee's current approved avatar)"
+            )
+        if sub.get("hr_notes"):
+            st.text(f"Notes: {sub['hr_notes']}")
